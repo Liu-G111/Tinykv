@@ -1,0 +1,143 @@
+#pragma once
+
+#include <vector>
+#include <memory>
+#include <string>
+#include <map>
+#include <atomic>
+#include <thread>
+#include <condition_variable>
+
+#include "core/Memtable.hpp"
+#include "core/SSTable.hpp"
+#include "core/WriteAheadLog.hpp"
+
+#include "core/ReplicationManager.hpp"
+
+namespace core
+{
+    class ReplicationManager; // 前向声明
+
+    struct LSMTreeConfig{
+        size_t memtable_max_size = 64 * 1024 * 1024; // 64MB
+        size_t level0_max_tables = 4;                // L0最大SSTable数量
+        size_t level_base_size = 1 * 1024 * 1024;   // 1MB
+        int level_multiplier = 10;                   // 每层大小倍数
+        int max_levels = 7;                          // 最大层级
+        std::string data_dir = "./lsm_data";         // 数据目录
+        bool enable_wal = "true";                      // 是否启用WAL
+        size_t block_size = 4096;                    // SSTable块大小
+        size_t write_buffer_size = 4 * 1024 * 1024;  // 写缓冲区大小
+        size_t sstable_size_limit = 2 * 1024 * 1024; // SSTable大小限制 (2MB)
+    };
+
+    // LSM树状态
+    enum class LSMstate
+    {
+        RUNNING,      // 运行中
+        FLUSHING,     // 刷盘中
+        COMPACTING,   // 压缩中
+        CLOSING,       // 关闭中
+        CLOSED        // 已关闭
+    };
+
+
+    // LSM树主类
+    class LSMtree
+    {
+    private:
+        // 核心组件
+        std::shared_ptr<MemTableManager> memtable_manager_;
+        std::shared_ptr<WriteAheadLog> wal_;
+        std::vector<std::shared_ptr<SSTableManager>> sstable_levels_;
+        std::shared_ptr<core::ReplicationManager> replication_manager_; // 复制管理器
+
+        // 配置和状态
+        LSMTreeConfig config_;
+        std::atomic<LSMstate> state_;
+        std::atomic<uint64_t> sequence_num_; // 序列号（用于时间戳）
+
+        // 后台线程
+        std::thread flush_thread_;  // 后台刷盘线程
+        std::thread compaction_thread_; // 后台压缩线程
+        std::atomic<bool> stop_background_thread_;
+
+        // 同步原语
+        std::mutex operation_mutex_;
+        std::condition_variable flush_cv_; // 刷盘条件变量
+        std::condition_variable compaction_cv_; // 压缩条件变量
+
+    private:
+        bool init_data_directory();     // 初始化数据目录
+        bool load_existing_sstables();  // 加载已有的SSTable
+        bool recover_from_wal();        // 从WAL恢复数据
+
+        void flush_background_task(); // 后台刷盘任务
+        void compaction_background_task(); // 后台压缩任务
+
+        // 刷盘MemTable到SSTable
+        bool flush_memtable(const std::vector<Entry> &entries);
+
+        // 合并压缩
+        bool compact_level(int level);
+        std::vector<std::shared_ptr<SSTable>> compact_tables(const std::vector<std::shared_ptr<SSTable>> &input_tables, int target_level);
+
+        // 生成SSTable文件名
+        std::string generate_sstable_filename(int level, uint64_t timestamp);
+
+    public:
+        // LSMtree(const std::string &config_file);
+
+        LSMtree(const LSMTreeConfig &config);
+        ~LSMtree();
+
+        // 设置复制管理器
+        void SetReplicationManager(const std::shared_ptr<core::ReplicationManager> &replication_manager);
+
+        bool open();
+
+        bool close();
+
+        // 插入或更新键值对
+        bool Put(const std::string &key, const std::string &value);
+
+        // 删除键值对
+        bool Remove(const std::string &key);
+
+        // 获取键对应的值
+        std::optional<std::string> Get(const std::string &key);
+
+        // 范围扫描
+        std::vector<std::pair<std::string, std::string>> Scan(const std::string &start_key, const std::string &end_key);
+
+        // 手动触发刷盘和压缩
+        void trigger_flush();
+        void trigger_compaction();
+
+        // 获取统计信息
+        struct Statistics
+        {
+            size_t memtable_size;
+            size_t memtable_entries;
+            size_t immutable_memtables;
+            std::vector<size_t> level_sizes;
+            std::vector<size_t> level_tables;
+            uint64_t sequence_number;
+        };
+
+        Statistics get_statistics() const;
+
+        // 配置
+        const LSMTreeConfig &config() const { return config_; }
+
+        // 状态
+        LSMstate state() const { return state_; }
+        bool is_running() const { return state_ == LSMstate::RUNNING; }
+        bool is_compacting() const { return state_ == LSMstate::COMPACTING; }
+
+        // 复制相关
+        std::shared_ptr<WriteAheadLog> GetWAL() const { return wal_; }
+        bool CreateSnapshot(const std::string &snapshot_path);  // 创建快照
+        bool LoadSnapshot(const std::string &snapshot_path);    // 从快照加载数据
+    };
+}
