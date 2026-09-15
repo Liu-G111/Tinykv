@@ -1,12 +1,7 @@
 #include "core/ReplicationManager.hpp"
 #include <iostream>
 #include <sstream>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/select.h>
+#include "platform.hpp"
 #include <chrono>
 #include <filesystem>
 #include <cstring>
@@ -363,19 +358,17 @@ namespace core
     {
         std::cerr << "[Replication] Connecting to master " << config_.master_address << ":" << config_.master_port << std::endl;
 
-        // 创建socket
-        master_fd_ = socket(AF_INET, SOCK_STREAM, 0);
+        master_fd_ = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
         if (master_fd_ == -1)
         {
-            std::cerr << "[Replication] Failed to create socket: " << strerror(errno) << std::endl;
+            std::cerr << "[Replication] Failed to create socket" << std::endl;
             return false;
         }
 
-        // 设置地址
         struct sockaddr_in master_addr;
         memset(&master_addr, 0, sizeof(master_addr));
         master_addr.sin_family = AF_INET;
-        master_addr.sin_port = htons(config_.master_port);
+        master_addr.sin_port = htons(static_cast<u_short>(config_.master_port));
         if (inet_pton(AF_INET, config_.master_address.c_str(), &master_addr.sin_addr) != 1)
         {
             std::cerr << "[Replication] Invalid master address" << std::endl;
@@ -384,10 +377,9 @@ namespace core
             return false;
         }
 
-        // 连接
-        if (connect(master_fd_, (struct sockaddr *)&master_addr, sizeof(master_addr)) == -1)
+        if (connect(static_cast<SOCKET>(master_fd_), (struct sockaddr *)&master_addr, sizeof(master_addr)) == -1)
         {
-            std::cerr << "[Replication] Failed to connect to master: " << strerror(errno) << std::endl;
+            std::cerr << "[Replication] Failed to connect to master" << std::endl;
             CloseConnection(master_fd_);
             master_fd_ = -1;
             return false;
@@ -743,27 +735,26 @@ namespace core
 
     bool ReplicationManager::SendData(int fd, const std::string &data)
     {
-        ssize_t sent = send(fd, data.c_str(), data.size(), 0);
+        ssize_t sent = send(static_cast<SOCKET>(fd), data.c_str(), static_cast<int>(data.size()), 0);
         if (sent == -1)
         {
-            std::cerr << "[Replication] Failed to send data: " << strerror(errno) << std::endl;
+            std::cerr << "[Replication] Failed to send data" << std::endl;
             return false;
         }
-        return sent == data.size();
+        return static_cast<size_t>(sent) == data.size();
     }
 
     bool ReplicationManager::ReceiveData(int fd, std::string &data)
     {
         char buffer[4096];
-        ssize_t received = recv(fd, buffer, sizeof(buffer), 0);
+        ssize_t received = recv(static_cast<SOCKET>(fd), buffer, sizeof(buffer), 0);
         if (received == -1)
         {
-            std::cerr << "[Replication] Failed to receive data: " << strerror(errno) << std::endl;
+            std::cerr << "[Replication] Failed to receive data" << std::endl;
             return false;
         }
         else if (received == 0)
         {
-            // 连接关闭
             return false;
         }
 
@@ -775,7 +766,7 @@ namespace core
     {
         if (fd != -1)
         {
-            close(fd);
+            tk_close_fd(fd);
         }
     }
 

@@ -4,32 +4,21 @@
 #include <thread>
 #include <atomic>
 
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <unistd.h>
-#include <fcntl.h>  // for fcntl
-#include <errno.h>
-#include <netinet/tcp.h> // for TCP_NODELAY
-
-#include <string.h> // for memset
-#include <iostream> // for std::cerr
-#include <arpa/inet.h> // for inet_ntoa, ntohs
-
+#include "platform.hpp"
 #include "Reactors/event_loop.hpp"
 #include "Reactors/LoadBalancer.hpp"
 #include "Reactors/SubReactor.hpp"
 
-// 主Reactor：只负责accept新连接
 namespace Reactors
 {
     class MainReactor
     {
     private:
-        EventLoop main_loop_;        // 主事件循环
-        LoadBalancer& load_balancer_; // 负载均衡器
+        EventLoop main_loop_;
+        LoadBalancer& load_balancer_;
         int listen_fd_;
         std::thread::id main_thread_id;
-        bool owns_load_balancer_; // 标记是否拥有负载均衡器
+        bool owns_load_balancer_;
 
     public:
         MainReactor(LoadBalancer &load_balancer)
@@ -43,7 +32,7 @@ namespace Reactors
 
         MainReactor(int thread_num = std::thread::hardware_concurrency())
             : main_loop_(),
-              load_balancer_(*new LoadBalancer(thread_num)), // 动态创建并拥有负载均衡器
+              load_balancer_(*new LoadBalancer(thread_num)),
               listen_fd_(-1),
               main_thread_id(std::this_thread::get_id()),
               owns_load_balancer_(true)
@@ -54,7 +43,7 @@ namespace Reactors
         {
             if (listen_fd_ >= 0)
             {
-                close(listen_fd_);
+                tk_close_fd(listen_fd_);
             }
             if (owns_load_balancer_)
             {
@@ -62,48 +51,42 @@ namespace Reactors
             }
         }
 
-        // 设置监听套接字
         bool SetListenSocket(int port, int backlog = 1024)
         {
-            listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
+            listen_fd_ = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
             if (listen_fd_ < 0)
             {
-                perror("socket");
                 return false;
             }
 
-            // 设置地址重用
             int opt = 1;
-            setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-            setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+            setsockopt(static_cast<SOCKET>(listen_fd_), SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+#ifdef SO_REUSEPORT
+            setsockopt(static_cast<SOCKET>(listen_fd_), SOL_SOCKET, SO_REUSEPORT, (const char*)&opt, sizeof(opt));
+#endif
 
-            // 绑定地址
             sockaddr_in addr;
             memset(&addr, 0, sizeof(addr));
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = htonl(INADDR_ANY);
-            addr.sin_port = htons(port);
+            addr.sin_port = htons(static_cast<u_short>(port));
 
-            if (bind(listen_fd_, (sockaddr *)&addr, sizeof(addr)) < 0)
+            if (bind(static_cast<SOCKET>(listen_fd_), (sockaddr *)&addr, sizeof(addr)) < 0)
             {
-                close(listen_fd_);
+                tk_close_fd(listen_fd_);
                 listen_fd_ = -1;
                 return false;
             }
 
-            // 开始监听
-            if (listen(listen_fd_, backlog) < 0)
+            if (listen(static_cast<SOCKET>(listen_fd_), backlog) < 0)
             {
-                close(listen_fd_);
+                tk_close_fd(listen_fd_);
                 listen_fd_ = -1;
                 return false;
             }
 
-            // 设置监听套接字为非阻塞
-            int flags = fcntl(listen_fd_, F_GETFL, 0);
-            fcntl(listen_fd_, F_SETFL, flags | O_NONBLOCK);
+            tk_set_nonblocking(listen_fd_);
 
-            // 注册accept事件
             main_loop_.UpdateChannel(
                 listen_fd_,
                 EventLoop::kReadEvent,
@@ -112,45 +95,49 @@ namespace Reactors
             return true;
         }
 
-        // 启动主事件循环
         void Start()
         {
             main_loop_.Run();
         }
 
-        // 停止主事件循环
         void Stop()
         {
             main_loop_.Stop();
         }
 
-        // 主Reactor处理accept事件
         void OnAccept(int listen_fd)
         {
             sockaddr_in client_addr;
+#ifdef _WIN32
+            int client_len = sizeof(client_addr);
+#else
             socklen_t client_len = sizeof(client_addr);
+#endif
 
             while (true)
             {
-                int client_fd = accept4(listen_fd_, (sockaddr *)&client_addr, &client_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                int client_fd = static_cast<int>(accept(static_cast<SOCKET>(listen_fd_), (sockaddr *)&client_addr, &client_len));
                 if (client_fd < 0)
                 {
+#ifdef _WIN32
+                    if (TK_ERR == TK_WOULDBLOCK)
+#else
                     if (errno == EAGAIN || errno == EWOULDBLOCK)
+#endif
                     {
                         break;
                     }
                     else
                     {
-                        perror("accept");
+                        std::cerr << "[MainReactor] accept error: " << TK_ERR << std::endl;
                         continue;
                     }
                 }
 
+                std::cerr << "[MainReactor] Accepted fd=" << client_fd << std::endl;
 
-                // 设置TCP_NODELAY等选项
                 SetSocketOptions(client_fd);
 
-                // 分配给子Reactor处理
                 SubReactor *target = load_balancer_.Select();
                 if (target)
                 {
@@ -158,20 +145,17 @@ namespace Reactors
                 }
                 else
                 {
-                    // 没有可用的子Reactor，关闭连接
-                    close(client_fd);
+                    tk_close_fd(client_fd);
                 }
             }
         }
 
     private:
-        // 设置TCP选项
         void SetSocketOptions(int fd)
         {
             int yes = 1;
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
-            setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
+            setsockopt(static_cast<SOCKET>(fd), IPPROTO_TCP, TCP_NODELAY, (const char*)&yes, sizeof(yes));
+            setsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_KEEPALIVE, (const char*)&yes, sizeof(yes));
         }
     };
-
 }

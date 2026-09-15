@@ -8,7 +8,7 @@
 core::LSMTreeConfig tconfig;
 
 void parsetest(){
-    Utils::parseConfig config("/home/pengbenchi/tinykv/lsmConfig.conf");
+    Utils::parseConfig config("../lsmConfig.conf");
     std::cout << "config_map_: " << std::endl;
     auto config_map = config.getAllConfigs();
     for (const auto &pair : config_map)

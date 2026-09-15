@@ -1,7 +1,4 @@
 #include "Reactors/SubReactor.hpp"
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/tcp.h>
 #include "core/LSMtree.hpp"
 
 namespace Reactors
@@ -20,16 +17,13 @@ namespace Reactors
         Stop();
     }
 
-    // 启动子Reactor的事件循环
     void SubReactor::Start()
     {
         sub_loop_.Run();
     }
 
-    // 停止子Reactor的事件循环
     void SubReactor::Stop()
     {
-        // 停止事件循环
         sub_loop_.Stop();
     }
 
@@ -40,7 +34,6 @@ namespace Reactors
 
     void SubReactor::AddConnection(int client_fd, const sockaddr_in &addr)
     {
-
         if (client_fd < 0)
         {
             return;
@@ -55,11 +48,10 @@ namespace Reactors
         }
         catch (const std::exception &e)
         {
-            close(client_fd);
+            tk_close_fd(client_fd);
         }
     }
 
-    // 处理待处理的连接
     void SubReactor::HandlePendingConnections()
     {
         constexpr size_t BATCH_SIZE = 32;
@@ -67,23 +59,20 @@ namespace Reactors
 
         try
         {
-            // 批量出队连接
             size_t count = pending_fds_.try_dequeue_bulk(connections, BATCH_SIZE);
 
             for (size_t i = 0; i < count; ++i)
             {
                 auto [fd, addr] = connections[i];
 
-                // 安全检查
                 if (fd < 0)
                 {
-                    continue; // 跳过无效的文件描述符
+                    continue;
                 }
 
                 CreateConnection(fd, addr);
             }
 
-            // 如果队列中还有更多连接，继续处理
             if (count == BATCH_SIZE)
             {
                 sub_loop_.QueueInLoop([this]()
@@ -92,40 +81,38 @@ namespace Reactors
         }
         catch (const std::exception &e)
         {
-            // 处理异常（如日志记录）
         }
     }
 
-    // 为新连接创建处理逻辑
     void SubReactor::CreateConnection(int fd, const sockaddr_in &addr)
     {
-        // 检查连接是否已经存在
         if (connections_.find(fd) != connections_.end())
         {
-            return; // 连接已存在，避免重复添加
+            return;
         }
         auto conn = std::make_shared<TcpConnection>(fd, addr, storage_, replication_manager_);
 
         conn->read_buffer.clear();
-        // 设置非阻塞和TCP_NODELAY
         SetNonBlocking(fd);
         SetTcpNoDelay(fd);
-        // 注册读事件
         sub_loop_.UpdateChannel(fd, EventLoop::EventType::kReadEvent, std::bind(&SubReactor::OnRead, this, conn));
 
         connections_[fd] = conn;
         connection_count_.fetch_add(1, std::memory_order_release);
     }
 
-    // 读事件处理
     void SubReactor::OnRead(TcpConnectionPtr conn)
     {
         char buff[4096];
-        int nread = read(conn->fd, buff, sizeof(buff));
+        int nread = static_cast<int>(recv(static_cast<SOCKET>(conn->fd), buff, sizeof(buff), 0));
 
         if (nread <= 0)
         {
+#ifdef _WIN32
+            if (TK_ERR == TK_WOULDBLOCK)
+#else
             if (errno == EAGAIN || errno == EWOULDBLOCK)
+#endif
             {
                 return;
             }
@@ -133,16 +120,12 @@ namespace Reactors
             return;
         }
 
-        // 将新读取的数据追加到缓冲区
         conn->read_buffer.append(buff, nread);
 
-        // 使用事件循环的队列异步处理连接
-        sub_loop_.QueueInLoop([this, conn]() {
-            HandleConnection(conn);
-        });
+        sub_loop_.QueueInLoop([this, conn]()
+                              { HandleConnection(conn); });
     }
 
-    // 处理连接的协程函数
     void SubReactor::HandleConnection(TcpConnectionPtr conn)
     {
         try
@@ -152,83 +135,77 @@ namespace Reactors
                 return;
             }
 
-            // 使用CommandProcessor处理请求
             std::string response;
             bool success = conn->command_processor->ProcessRequest(conn->read_buffer, response);
             if (success)
             {
-                // 发送响应
                 SendResponse(conn, response);
-                // 清空已处理的请求数据
                 conn->read_buffer.clear();
             }
-            // 即使处理失败，也不要阻塞，继续处理下一个请求
-        } catch (const std::exception &e) {
+        }
+        catch (const std::exception &e)
+        {
             std::cerr << "HandleConnection failed: " << e.what() << std::endl;
             CloseConnection(conn);
         }
     }
 
-    // 设置非阻塞
     void SubReactor::SetNonBlocking(int fd)
     {
-        int flags = fcntl(fd, F_GETFL, 0);
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        tk_set_nonblocking(fd);
     }
 
-    // 设置TCP_NODELAY
     void SubReactor::SetTcpNoDelay(int fd)
     {
         int opt = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+        setsockopt(static_cast<SOCKET>(fd), IPPROTO_TCP, TCP_NODELAY, (const char*)&opt, sizeof(opt));
     }
 
-    // 发送响应的协程函数
     void SubReactor::SendResponse(TcpConnectionPtr conn, const std::string &response)
     {
         try
         {
             const char* data = response.data();
             size_t remaining = response.size();
-            
+
             while (remaining > 0)
             {
-                ssize_t n = write(conn->fd, data, remaining);
+                ssize_t n = send(static_cast<SOCKET>(conn->fd), data, static_cast<int>(remaining), 0);
                 if (n < 0)
                 {
+#ifdef _WIN32
+                    if (TK_ERR == TK_WOULDBLOCK)
+#else
                     if (errno == EAGAIN || errno == EWOULDBLOCK)
+#endif
                     {
-                        // 非阻塞模式下资源暂时不可用，等待下一次写事件
                         return;
                     }
                     else
                     {
-                        // 其他错误，关闭连接
                         CloseConnection(conn);
                         return;
                     }
                 }
                 else if (n == 0)
                 {
-                    // 连接关闭
                     CloseConnection(conn);
                     return;
                 }
                 else
                 {
-                    // 更新已发送数据量
                     data += n;
                     remaining -= n;
                 }
             }
-        } catch (const std::exception &e)
+        }
+        catch (const std::exception &e)
         {
             std::cerr << "SendResponse failed: " << e.what() << std::endl;
             CloseConnection(conn);
         }
     }
 
-    // 关闭连接
     void SubReactor::CloseConnection(TcpConnectionPtr conn)
     {
         if (conn->closed)
@@ -236,18 +213,13 @@ namespace Reactors
             return;
         }
         conn->closed = true;
-        
-        // 移除事件监听
+
         sub_loop_.RemoveChannel(conn->fd);
-        
-        // 关闭文件描述符
-        close(conn->fd);
-        
-        // 从连接映射中移除
+
+        tk_close_fd(conn->fd);
+
         connections_.erase(conn->fd);
-        
-        // 减少连接计数
+
         connection_count_.fetch_sub(1, std::memory_order_release);
     }
-
 }

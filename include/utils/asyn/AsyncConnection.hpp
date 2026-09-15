@@ -12,8 +12,6 @@ namespace Utils::Asyn
     public:
         AsyncConnection(int fd) : fd_(fd) {}
 
-        // 异步读取HTTP请求
-
         struct ReadAwaiter
         {
             int fd_;
@@ -36,16 +34,18 @@ namespace Utils::Asyn
                 if (!event_loop)
                     return;
 
-                // 注册异步读取等待
                 event_loop->AddAsyncIOWait(fd_, Core::AsyncOpType::READ,
                                            [this]()
                                            {
-                                               this->result_ = read(fd_, buffer_, size_);
+                                               this->result_ = recv(static_cast<SOCKET>(fd_), buffer_, static_cast<int>(size_), 0);
                                                if (result_ < 0)
                                                {
+#ifdef _WIN32
+                                                   result_ = -static_cast<ssize_t>(TK_ERR);
+#else
                                                    result_ = -errno;
+#endif
                                                }
-                                               // 恢复协程
                                                auto current_coroutine = Core::Coroutine::current();
                                                if (current_coroutine)
                                                {
@@ -57,7 +57,6 @@ namespace Utils::Asyn
             ssize_t await_resume() { return result_; }
         };
 
-        // 异步写入HTTP响应
         struct WriteAwaiter
         {
             int fd_;
@@ -80,16 +79,18 @@ namespace Utils::Asyn
                 if (!event_loop)
                     return;
 
-                // 注册异步写入等待
                 event_loop->AddAsyncIOWait(fd_, Core::AsyncOpType::WRITE,
                                            [this]()
                                            {
-                                               this->result_ = write(fd_, buffer_, size_);
+                                               this->result_ = send(static_cast<SOCKET>(fd_), buffer_, static_cast<int>(size_), 0);
                                                if (result_ < 0)
                                                {
+#ifdef _WIN32
+                                                   result_ = -static_cast<ssize_t>(TK_ERR);
+#else
                                                    result_ = -errno;
+#endif
                                                }
-                                               // 恢复协程
                                                auto current_coroutine = Core::Coroutine::current();
                                                if (current_coroutine)
                                                {

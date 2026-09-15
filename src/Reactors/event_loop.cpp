@@ -1,28 +1,88 @@
 #include "Reactors/event_loop.hpp"
 #include <iostream>
 
+#ifdef _WIN32
+#ifndef FD_SETSIZE
+#define FD_SETSIZE 4096
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#endif
+
 namespace Reactors
 {
-    // 全局事件循环指针
     Reactors::EventLoop *Reactors::EventLoop::global_event_loop_ = nullptr;
     thread_local Reactors::EventLoop *Reactors::EventLoop::current_event_loop_ = nullptr;
+
     EventLoop *EventLoop::GetCurrentEventLoop()
     {
         return current_event_loop_;
     }
-    // 设置全局事件循环
+
     void EventLoop::SetGlobalEventLoop(EventLoop *loop)
     {
         global_event_loop_ = loop;
     }
 
+#ifdef _WIN32
     EventLoop::EventLoop()
-        : epoll_fd_(epoll_create1(EPOLL_CLOEXEC)),
-          wakeup_fd_(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
+        : wakeup_fd_(-1),
+          wakeup_write_fd_(-1),
           looping_(false),
-          quit_(false),
-          active_events_(16)
+          quit_(false)
     {
+        max_fd_ = 0;
+        FD_ZERO(&read_fds_);
+        FD_ZERO(&write_fds_);
+
+        // Create a loopback TCP socket pair for wakeup
+        SOCKET lsock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        bind(lsock, (sockaddr*)&addr, sizeof(addr));
+        listen(lsock, 1);
+        int len = sizeof(addr);
+        getsockname(lsock, (sockaddr*)&addr, &len);
+
+        SOCKET read_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        connect(read_sock, (sockaddr*)&addr, sizeof(addr));
+        SOCKET write_sock = accept(lsock, nullptr, nullptr);
+        closesocket(lsock);
+
+        wakeup_fd_ = static_cast<int>(read_sock);
+        wakeup_write_fd_ = static_cast<int>(write_sock);
+
+        // Set both to non-blocking
+        u_long mode = 1;
+        ioctlsocket(read_sock, FIONBIO, &mode);
+        ioctlsocket(write_sock, FIONBIO, &mode);
+
+        UpdateChannel(wakeup_fd_, kReadEvent, [this](int)
+                      { HandleWakeup(); });
+    }
+
+    EventLoop::~EventLoop()
+    {
+        tk_close_fd(wakeup_fd_);
+        tk_close_fd(wakeup_write_fd_);
+    }
+
+#else
+
+    EventLoop::EventLoop()
+        : wakeup_fd_(-1),
+          wakeup_write_fd_(-1),
+          looping_(false),
+          quit_(false)
+    {
+        epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+        wakeup_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         UpdateChannel(wakeup_fd_, kReadEvent, [this](int)
                       { HandleWakeup(); });
     }
@@ -32,6 +92,8 @@ namespace Reactors
         close(epoll_fd_);
         close(wakeup_fd_);
     }
+
+#endif
 
     void EventLoop::Run()
     {
@@ -59,76 +121,88 @@ namespace Reactors
 
     void EventLoop::WakeUp()
     {
+#ifdef _WIN32
+        char one = 1;
+        send(static_cast<SOCKET>(wakeup_write_fd_), &one, 1, 0);
+#else
         uint64_t one = 1;
         write(wakeup_fd_, &one, sizeof(one));
+#endif
     }
 
-    // 事件注册
     void EventLoop::UpdateChannel(int fd, EventType events, const EventCallback &read_cb, const EventCallback &write_cb)
     {
-        struct epoll_event ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.data.fd = fd;
-        ev.events = static_cast<uint32_t>(events);
-
         auto it = channels_.find(fd);
         if (it == channels_.end())
         {
             channels_[fd] = {fd, events, read_cb, write_cb};
-            epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev);
         }
         else
         {
             it->second.events = events;
             it->second.read_callback = read_cb;
             it->second.write_callback = write_cb;
+        }
+
+#ifndef _WIN32
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.data.fd = fd;
+        ev.events = static_cast<uint32_t>(events);
+
+        if (it == channels_.end())
+        {
+            epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev);
+        }
+        else
+        {
             epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &ev);
         }
+#endif
     }
 
-    // 事件注销
     void EventLoop::RemoveChannel(int fd)
     {
         auto it = channels_.find(fd);
         if (it != channels_.end())
         {
+#ifndef _WIN32
             epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+#endif
             channels_.erase(it);
         }
     }
 
-    // 处理唤醒事件
     void EventLoop::HandleWakeup()
     {
+#ifdef _WIN32
+        char buf[64];
+        recv(static_cast<SOCKET>(wakeup_fd_), buf, sizeof(buf), 0);
+#else
         uint64_t one = 0;
         read(wakeup_fd_, &one, sizeof(one));
+#endif
     }
 
-    // 处理挂起任务
     void EventLoop::DoPendingTasks()
     {
         std::function<void()> task;
-
         while (pending_tasks_.try_dequeue(task))
         {
             task();
         }
     }
 
-    // 恢复协程
-    // 恢复协程
     void EventLoop::ResumeCoroutines()
     {
         std::vector<std::shared_ptr<Utils::Coroutine::Coroutine>> batch_coroutines;
         std::shared_ptr<Utils::Coroutine::Coroutine> coroutine;
 
-        // 批量获取协程，减少队列操作次数
         while (batch_coroutines.size() < 100 && coroutines_.try_dequeue(coroutine))
         {
             batch_coroutines.push_back(coroutine);
         }
 
-        // 处理获取到的协程
         for (auto &coroutine : batch_coroutines)
         {
             if (coroutine && !coroutine->done())
@@ -142,7 +216,6 @@ namespace Reactors
         }
     }
 
-    // 检查异步I/O等待
     void EventLoop::checkAsyncIO(int fd, uint32_t events)
     {
         std::lock_guard<std::mutex> lock(async_io_mutex_);
@@ -152,43 +225,119 @@ namespace Reactors
         {
             for (auto &wait : it->second)
             {
-                if ((events & EPOLLIN && wait.op_type == Utils::Asyn::AsyncOpType::READ) ||
-                    (events & EPOLLOUT && wait.op_type == Utils::Asyn::AsyncOpType::WRITE))
+                if ((events & kReadEvent && wait.op_type == Utils::Asyn::AsyncOpType::READ) ||
+                    (events & kWriteEvent && wait.op_type == Utils::Asyn::AsyncOpType::WRITE))
                 {
-                    wait.callback(); // 触发异步I/O回调
+                    wait.callback();
                 }
             }
 
-            // 清理已触发的等待
             it->second.erase(
                 std::remove_if(it->second.begin(), it->second.end(),
-                               [events](const AsyncIOWait &wait)
+                               [events, this](const AsyncIOWait &wait)
                                {
-                                   return (events & EPOLLIN && wait.op_type == Utils::Asyn::AsyncOpType::READ) ||
-                                          (events & EPOLLOUT && wait.op_type == Utils::Asyn::AsyncOpType::WRITE);
+                                   return (events & kReadEvent && wait.op_type == Utils::Asyn::AsyncOpType::READ) ||
+                                          (events & kWriteEvent && wait.op_type == Utils::Asyn::AsyncOpType::WRITE);
                                }),
                 it->second.end());
         }
     }
 
-    // 添加协程到事件循环
     void EventLoop::AddCoroutine(std::shared_ptr<Utils::Coroutine::Coroutine> coroutine)
     {
         coroutines_.enqueue(coroutine);
-        
-        WakeUp(); // 唤醒事件循环以处理新协程
+        WakeUp();
     }
 
-    // 事件循环 核心函数
     void EventLoop::Loop()
     {
+#ifdef _WIN32
+        while (!quit_)
+        {
+            FD_ZERO(&read_fds_);
+            FD_ZERO(&write_fds_);
+            max_fd_ = 0;
+
+            fd_set error_fds;
+            FD_ZERO(&error_fds);
+
+            for (auto &[fd, channel] : channels_)
+            {
+                if (channel.events & kReadEvent)
+                {
+                    FD_SET(static_cast<SOCKET>(fd), &read_fds_);
+                }
+                if (channel.events & kWriteEvent)
+                {
+                    FD_SET(static_cast<SOCKET>(fd), &write_fds_);
+                }
+                FD_SET(static_cast<SOCKET>(fd), &error_fds);
+                if (fd > max_fd_) max_fd_ = fd;
+            }
+
+            if (channels_.empty())
+            {
+                DoPendingTasks();
+                ResumeCoroutines();
+                Sleep(1);
+                continue;
+            }
+
+            fd_set read_set = read_fds_;
+            fd_set write_set = write_fds_;
+            fd_set error_set = error_fds;
+
+            timeval tv;
+            tv.tv_sec = 0;
+            tv.tv_usec = 100000;
+
+            int num_events = select(0, &read_set, &write_set, &error_set, &tv);
+
+            if (num_events > 0)
+            {
+                for (auto &[fd, channel] : channels_)
+                {
+                    uint32_t revents = 0;
+
+                    if (FD_ISSET(static_cast<SOCKET>(fd), &read_set))
+                        revents |= kReadEvent;
+                    if (FD_ISSET(static_cast<SOCKET>(fd), &write_set))
+                        revents |= kWriteEvent;
+                    if (FD_ISSET(static_cast<SOCKET>(fd), &error_set))
+                        revents |= kErrorEvent;
+
+                    if (revents == 0) continue;
+
+                    checkAsyncIO(fd, revents);
+
+                    if ((revents & kReadEvent) && channel.read_callback)
+                    {
+                        channel.read_callback(fd);
+                    }
+                    if ((revents & kWriteEvent) && channel.write_callback)
+                    {
+                        channel.write_callback(fd);
+                    }
+                    if (revents & kErrorEvent)
+                    {
+                        if (channel.read_callback)
+                            channel.read_callback(fd);
+                        else if (channel.write_callback)
+                            channel.write_callback(fd);
+                    }
+                }
+            }
+
+            DoPendingTasks();
+            ResumeCoroutines();
+        }
+#else
         while (!quit_)
         {
             int num_events = epoll_wait(epoll_fd_, active_events_.data(), static_cast<int>(active_events_.size()), 100);
 
             if (num_events > 0)
             {
-                // 处理活跃事件
                 for (int i = 0; i < num_events; ++i)
                 {
                     int fd = active_events_[i].data.fd;
@@ -196,7 +345,6 @@ namespace Reactors
                     if (it != channels_.end())
                     {
                         uint32_t revents = active_events_[i].events;
-                        // 检查异步I/O等待
                         checkAsyncIO(fd, revents);
 
                         if (revents & EPOLLIN && it->second.read_callback)
@@ -217,7 +365,6 @@ namespace Reactors
                     }
                 }
 
-                // 扩容
                 if (static_cast<size_t>(num_events) == active_events_.size())
                 {
                     active_events_.resize(active_events_.size() * 2);
@@ -225,25 +372,20 @@ namespace Reactors
             }
             else if (num_events == -1)
             {
-                // 处理错误
                 continue;
             }
 
-            // 处理待处理任务
             DoPendingTasks();
-
-            // 恢复协程
             ResumeCoroutines();
         }
+#endif
     }
 
-    // 添加异步I/O等待
     void EventLoop::AddAsyncIOWait(int fd, Utils::Asyn::AsyncOpType op_type,
                                    const std::function<void()> &callback)
     {
         std::lock_guard<std::mutex> lock(async_io_mutex_);
 
-        // 确保文件描述符已注册到epoll
         EventLoop::EventType events = EventLoop::kNoneEvent;
         if (op_type == Utils::Asyn::AsyncOpType::READ)
         {
@@ -254,14 +396,12 @@ namespace Reactors
             events = EventLoop::kWriteEvent;
         }
 
-        // 如果文件描述符尚未注册，先注册到epoll
         if (channels_.find(fd) == channels_.end())
         {
             UpdateChannel(fd, events);
         }
         else
         {
-            // 如果已注册，确保包含所需的事件类型
             auto &channel = channels_[fd];
             if ((channel.events & events) != events)
             {
@@ -273,7 +413,6 @@ namespace Reactors
         async_io_waiters_[fd].emplace_back(op_type, callback);
     }
 
-    // 移除异步I/O等待
     void EventLoop::RemoveAsyncIOWait(int fd, Utils::Asyn::AsyncOpType op_type)
     {
         std::lock_guard<std::mutex> lock(async_io_mutex_);
@@ -281,7 +420,6 @@ namespace Reactors
         auto it = async_io_waiters_.find(fd);
         if (it != async_io_waiters_.end())
         {
-            // 移除指定操作类型的等待
             it->second.erase(
                 std::remove_if(it->second.begin(), it->second.end(),
                                [op_type](const AsyncIOWait &wait)
@@ -290,12 +428,10 @@ namespace Reactors
                                }),
                 it->second.end());
 
-            // 如果没有更多等待，清理映射
             if (it->second.empty())
             {
                 async_io_waiters_.erase(it);
 
-                // 如果文件描述符没有其他用途，从epoll中移除
                 auto channel_it = channels_.find(fd);
                 if (channel_it != channels_.end() &&
                     channel_it->second.read_callback == nullptr &&

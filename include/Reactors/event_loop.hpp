@@ -2,18 +2,25 @@
 #include <vector>
 #include <unordered_map>
 #include <functional>
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
-#include <unistd.h>
 #include <string.h> // for memset
 #include <memory>
 #include <mutex>
 #include <atomic>
 
+#include "platform.hpp"
+
 #include "utils/coroutine/Coroutine.hpp"
-// #include "utils/coroutine/CoroutineList.hpp"
 #include "utils/concurrentqueue.h"
 #include "utils/asyn/AsyncIO.hpp"
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#endif
 
 namespace Reactors
 {
@@ -26,103 +33,89 @@ namespace Reactors
         enum EventType
         {
             kNoneEvent = 0,
+#ifdef _WIN32
+            kReadEvent = 1,
+            kWriteEvent = 2,
+            kErrorEvent = 4,
+#else
             kReadEvent = EPOLLIN,
             kWriteEvent = EPOLLOUT,
             kErrorEvent = EPOLLERR
+#endif
         };
 
         EventLoop();
         ~EventLoop();
 
-        // 禁止拷贝和移动
         EventLoop(const EventLoop &) = delete;
         EventLoop &operator=(const EventLoop &) = delete;
         EventLoop(EventLoop &&) = delete;
         EventLoop &operator=(EventLoop &&) = delete;
 
-        // 运行事件循环
         void Run();
-
-        // 停止事件循环
         void Stop();
-
-        // 向事件循环中添加任务
         void QueueInLoop(const std::function<void()> &task);
-
-        // 唤醒事件循环
         void WakeUp();
         int GetWakeupFd() const { return wakeup_fd_; }
 
-        // 事件注册和注销
         void UpdateChannel(int fd, EventType events, const EventCallback &read_cb = nullptr, const EventCallback &write_cb = nullptr);
         void RemoveChannel(int fd);
 
     private:
-        // 处理唤醒事件
         void HandleWakeup();
-
-        // 处理任务队列
         void DoPendingTasks();
-
-        // 恢复协程
         void ResumeCoroutines();
-
-        // 事件循环的核心函数
         void Loop();
-
         void checkAsyncIO(int fd, uint32_t events);
 
     public:
-        // 添加协程到事件循环
         void AddCoroutine(std::shared_ptr<Utils::Coroutine::Coroutine> coroutine);
-
-        // 添加异步I/O等待
         void AddAsyncIOWait(int fd, Utils::Asyn::AsyncOpType op_type,
                             const std::function<void()> &callback);
-
-        // 移除异步I/O等待
         void RemoveAsyncIOWait(int fd, Utils::Asyn::AsyncOpType op_type);
-
-        // 设置全局事件循环（用于异步I/O集成）
         static void SetGlobalEventLoop(EventLoop *loop);
-
         static EventLoop *GetCurrentEventLoop();
 
     private:
-        static EventLoop *global_event_loop_;               // 全局事件循环指针
-        static thread_local EventLoop *current_event_loop_; // 当前线程的事件循环指针
+        static EventLoop *global_event_loop_;
+        static thread_local EventLoop *current_event_loop_;
 
-        int epoll_fd_;              // epoll实例
-        int wakeup_fd_;             // eventfd用于唤醒
-        std::atomic<bool> looping_; // 事件循环是否在运行
-        std::atomic<bool> quit_;    // 是否退出事件循环
+        int wakeup_fd_;
+#ifdef _WIN32
+        int wakeup_write_fd_;
+#endif
+        std::atomic<bool> looping_;
+        std::atomic<bool> quit_;
 
         struct Channel
         {
-            int fd;                       // 文件描述符
-            EventType events;             // 关注的事件
-            EventCallback read_callback;  // 读事件回调
-            EventCallback write_callback; // 写事件回调
+            int fd;
+            EventType events;
+            EventCallback read_callback;
+            EventCallback write_callback;
         };
 
-        std::unordered_map<int, Channel> channels_; // fd到Channel的映射
-        std::vector<epoll_event> active_events_;    // 活跃事件列表
-        // std::vector<std::function<void()>> pending_tasks_; // 待处理任务队列
-        // std::mutex mutex_;                                 // 保护待处理任务队列的互斥锁
-        moodycamel::ConcurrentQueue<std::function<void()>> pending_tasks_; // 待处理任务队列
+        std::unordered_map<int, Channel> channels_;
 
-        // Core::CoroutineList coroutines_; // 协程列表
-        // std::mutex coroutine_mutex_;     // 保护协程列表的互斥锁
-        moodycamel::ConcurrentQueue<std::shared_ptr<Utils::Coroutine::Coroutine>> coroutines_; // 协程列表
+#ifdef _WIN32
+        // Windows: use select() with manual fd tracking
+        fd_set read_fds_;
+        fd_set write_fds_;
+        int max_fd_;
+#else
+        int epoll_fd_;
+        std::vector<epoll_event> active_events_;
+#endif
 
-        // 异步I/O等待映射
+        moodycamel::ConcurrentQueue<std::function<void()>> pending_tasks_;
+        moodycamel::ConcurrentQueue<std::shared_ptr<Utils::Coroutine::Coroutine>> coroutines_;
+
         struct AsyncIOWait
         {
             Utils::Asyn::AsyncOpType op_type;
             std::function<void()> callback;
         };
         std::unordered_map<int, std::vector<AsyncIOWait>> async_io_waiters_;
-        std::mutex async_io_mutex_; // 保护异步I/O等待映射的互斥锁
+        std::mutex async_io_mutex_;
     };
-
 }

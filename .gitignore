@@ -1,0 +1,11 @@
+
+bin/
+build/
+build_err.txt
+build_out.txt
+serr.txt
+server_err.txt
+server_out.txt
+sout.txt
+stress_test.ps1
+do_build.sh

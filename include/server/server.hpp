@@ -1,6 +1,6 @@
 #pragma once
 
-#include <signal.h>
+#include "platform.hpp"
 #include <memory>
 #include <iostream>
 #include <string>

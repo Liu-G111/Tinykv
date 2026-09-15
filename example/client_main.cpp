@@ -1,7 +1,7 @@
 #include <iostream>
 #include <string>
 #include <cstdlib>
-
+#include "platform.hpp"
 #include "client/tinykv_client.hpp"
 
 int main(int argc, char *argv[])
@@ -23,10 +23,11 @@ int main(int argc, char *argv[])
         ip = "127.0.0.1";
         port = 7069;
     }
-    // 创建客户端
+
+    tk_socket_init();
+
     client::TinykvClient client(ip, port);
 
-    // 连接到服务器
     if (!client.Connect())
     {
         std::cerr << "Failed to connect to server" << std::endl;
@@ -35,16 +36,13 @@ int main(int argc, char *argv[])
 
     std::cout << "Connected to TinyKV server at " << ip << ":" << port << std::endl;
 
-    // 创建命令处理器
     client::CommandHandler handler(client);
-
-    // 启动命令处理循环
     handler.Start();
 
-    // 断开连接
     client.Disconnect();
 
     std::cout << "Disconnected from server" << std::endl;
 
+    tk_socket_cleanup();
     return 0;
 }
