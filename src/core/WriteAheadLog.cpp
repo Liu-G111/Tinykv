@@ -1,6 +1,7 @@
 
 #include <cstring>
 #include <chrono>
+#include <algorithm>
 #include "core/WriteAheadLog.hpp"
 
 namespace core {
@@ -57,14 +58,14 @@ WALEntry WALEntry::deserialize(const std::string &data)
 
 // WriteAheadLog implementation
 WriteAheadLog::WriteAheadLog(const std::string &file_path)
-    : log_file_path_(file_path),
-      file_size_(0)
+    : log_file_path_(file_path)
 {
     open_for_writeing();
 }
 
 WriteAheadLog::~WriteAheadLog()
 {
+    std::unique_lock<std::shared_mutex> lock(file_mutex_);
     if (log_file_.is_open()) {
         log_file_.close();
     }
@@ -82,7 +83,7 @@ bool WriteAheadLog::open_for_writeing()
     
     // 获取当前文件大小
     log_file_.seekp(0, std::ios::end);
-    file_size_ = log_file_.tellp();
+    file_size_.store(static_cast<size_t>(log_file_.tellp()));
     
     return true;
 }
@@ -96,7 +97,9 @@ bool WriteAheadLog::open_for_reading()
 // append ： data  = | entry_size | entry_data |
 bool WriteAheadLog::append(const WALEntry &entry)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    // 先取共享锁（与截断互斥），再串行化写者
+    std::shared_lock<std::shared_mutex> file_lock(file_mutex_);
+    std::lock_guard<std::mutex> append_lock(append_mutex_);
     
     if (!log_file_.is_open()) {
         if (!open_for_writeing()) {
@@ -108,7 +111,7 @@ bool WriteAheadLog::append(const WALEntry &entry)
     std::string data = entry.serialize();
     
     // 写入条目大小
-    uint32_t entry_size = data.size();
+    uint32_t entry_size = static_cast<uint32_t>(data.size());
     log_file_.write(reinterpret_cast<const char*>(&entry_size), sizeof(uint32_t));
     
     // 写入条目数据
@@ -117,8 +120,15 @@ bool WriteAheadLog::append(const WALEntry &entry)
     // 刷新数据到磁盘，确保日志实时更新
     log_file_.flush();
     
-    // 更新文件大小
-    file_size_ += sizeof(uint32_t) + entry_size;
+    // 两次 write + flush 全部完成后才更新可见计数，
+    // 读方法按 file_size() 快照读取，因此不会看到半条记录
+    file_size_.store(file_size_.load() + sizeof(uint32_t) + entry_size);
+
+    uint64_t prev = last_sequence_.load();
+    while (entry.timestamp > prev &&
+           !last_sequence_.compare_exchange_weak(prev, entry.timestamp)) {
+    }
+    entry_count_.fetch_add(1);
     
     return true;
 }
@@ -140,6 +150,8 @@ bool WriteAheadLog::append_delete(const std::string &key, uint64_t timestamp)
 std::vector<WALEntry> WriteAheadLog::recover()
 {
     std::vector<WALEntry> entries;
+    ReadGuard guard(this);
+    std::shared_lock<std::shared_mutex> file_lock(file_mutex_);
     
     if (!open_for_reading()) {
         return entries;
@@ -170,7 +182,8 @@ std::vector<WALEntry> WriteAheadLog::recover()
 
 bool WriteAheadLog::clear()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    // 等待所有读者结束后独占文件
+    std::unique_lock<std::shared_mutex> file_lock(file_mutex_);
     
     // 关闭文件
     if (log_file_.is_open()) {
@@ -183,15 +196,61 @@ bool WriteAheadLog::clear()
         return false;
     }
     
-    // 更新文件大小
-    file_size_ = 0;
+    // 更新计数
+    file_size_.store(0);
+    last_sequence_.store(0);
+    entry_count_.store(0);
     
     return true;
 }
 
+bool WriteAheadLog::TryClear()
+{
+    // 在 state_mutex_ 下检查读者数并完成截断，避免 TOCTOU
+    std::lock_guard<std::mutex> state_lock(state_mutex_);
+    if (active_readers_ > 0) {
+        // 有复制线程/快照正在扫描：直接跳过本次截断，不等待
+        return false;
+    }
+    
+    std::unique_lock<std::shared_mutex> file_lock(file_mutex_);
+    
+    if (log_file_.is_open()) {
+        log_file_.close();
+    }
+    log_file_.open(log_file_path_, std::ios::binary | std::ios::trunc);
+    if (!log_file_.is_open()) {
+        return false;
+    }
+    
+    file_size_.store(0);
+    last_sequence_.store(0);
+    entry_count_.store(0);
+    
+    return true;
+}
+
+void WriteAheadLog::reset()
+{
+    std::lock_guard<std::mutex> state_lock(state_mutex_);
+    std::unique_lock<std::shared_mutex> file_lock(file_mutex_);
+    
+    if (log_file_.is_open()) {
+        log_file_.close();
+    }
+    if (read_file_.is_open()) {
+        read_file_.close();
+    }
+    
+    log_file_.open(log_file_path_, std::ios::binary | std::ios::trunc);
+    file_size_.store(0);
+    last_sequence_.store(0);
+    entry_count_.store(0);
+}
+
 void WriteAheadLog::flush()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> file_lock(file_mutex_);
     
     if (log_file_.is_open()) {
         log_file_.flush();
@@ -201,98 +260,96 @@ void WriteAheadLog::flush()
 std::vector<WALEntry> WriteAheadLog::GetEntriesFromOffset(size_t offset)
 {
     std::vector<WALEntry> entries;
-    std::ifstream file(log_file_path_, std::ios::binary);
+    ReadGuard guard(this);
+    std::shared_lock<std::shared_mutex> file_lock(file_mutex_);
     
+    size_t end_offset = file_size_.load();
+    if (offset >= end_offset) {
+        return entries;
+    }
+    
+    std::ifstream file(log_file_path_, std::ios::binary);
     if (!file.is_open()) {
         return entries;
     }
     
-    // 定位到指定偏移量
-    file.seekg(offset, std::ios::beg);
+    file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
     if (!file.good()) {
         return entries;
     }
     
-    // 读取从偏移量开始的所有日志条目
-    while (true) {
-        // 读取条目大小
+    size_t pos = offset;
+    while (pos < end_offset) {
         uint32_t entry_size = 0;
+        if (pos + sizeof(uint32_t) > end_offset) {
+            break;
+        }
         if (!file.read(reinterpret_cast<char*>(&entry_size), sizeof(uint32_t))) {
             break;
         }
+        pos += sizeof(uint32_t);
         
-        // 读取条目数据
+        if (pos + entry_size > end_offset) {
+            break;
+        }
         std::string entry_data;
         entry_data.resize(entry_size);
         if (!file.read(&entry_data[0], entry_size)) {
             break;
         }
+        pos += entry_size;
         
-        // 反序列化条目
         entries.push_back(WALEntry::deserialize(entry_data));
     }
     
-    file.close();
     return entries;
 }
 
 std::vector<WALEntry> WriteAheadLog::GetEntriesFromTimestamp(uint64_t timestamp)
 {
-    std::vector<WALEntry> entries;
-    std::ifstream file(log_file_path_, std::ios::binary);
-    
-    if (!file.is_open()) {
-        return entries;
-    }
-    
-    // 读取所有日志条目
-    while (true) {
-        // 读取条目大小
-        uint32_t entry_size = 0;
-        if (!file.read(reinterpret_cast<char*>(&entry_size), sizeof(uint32_t))) {
-            break;
-        }
-        
-        // 读取条目数据
-        std::string entry_data;
-        entry_data.resize(entry_size);
-        if (!file.read(&entry_data[0], entry_size)) {
-            break;
-        }
-        
-        // 反序列化条目
-        WALEntry entry = WALEntry::deserialize(entry_data);
-        
-        // 只添加时间戳大于指定时间戳的条目
-        if (entry.timestamp > timestamp) {
-            entries.push_back(entry);
-        }
-    }
-    
-    file.close();
-    return entries;
+    // 语义：保留时间戳严格大于 timestamp 的条目
+    std::vector<WALEntry> all = GetEntriesFromSequence(timestamp + 1);
+    return all;
 }
 
 std::vector<WALEntry> WriteAheadLog::GetEntriesFromSequence(uint64_t next_seq)
 {
     std::vector<WALEntry> entries;
-    std::ifstream file(log_file_path_, std::ios::binary);
+    ReadGuard guard(this);
+    std::shared_lock<std::shared_mutex> file_lock(file_mutex_);
 
+    // 快照可读范围：append 完成后才会推进 file_size_，
+    // 因此这里不会读到写了一半的条目
+    const size_t end_offset = file_size_.load();
+    if (end_offset == 0) {
+        return entries;
+    }
+
+    std::ifstream file(log_file_path_, std::ios::binary);
     if (!file.is_open()) {
         return entries;
     }
 
-    while (true) {
+    size_t pos = 0;
+    while (pos < end_offset) {
         uint32_t entry_size = 0;
+        if (pos + sizeof(uint32_t) > end_offset) {
+            break;
+        }
         if (!file.read(reinterpret_cast<char*>(&entry_size), sizeof(uint32_t))) {
             break;
         }
+        pos += sizeof(uint32_t);
 
+        if (pos + entry_size > end_offset) {
+            break;
+        }
         std::string entry_data;
         entry_data.resize(entry_size);
         if (!file.read(&entry_data[0], entry_size)) {
             break;
         }
+        pos += entry_size;
 
         WALEntry entry = WALEntry::deserialize(entry_data);
         if (entry.timestamp >= next_seq) {
@@ -300,7 +357,6 @@ std::vector<WALEntry> WriteAheadLog::GetEntriesFromSequence(uint64_t next_seq)
         }
     }
 
-    file.close();
     return entries;
 }
 

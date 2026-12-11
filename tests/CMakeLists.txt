@@ -10,4 +10,9 @@ add_executable(test_sequence_recovery test_sequence_recovery.cpp)
 target_link_libraries(test_sequence_recovery PRIVATE tinykv)
 add_test(NAME sequence_recovery COMMAND test_sequence_recovery)
 
+add_executable(test_wal_api test_wal_api.cpp)
+target_link_libraries(test_wal_api PRIVATE tinykv)
+add_test(NAME wal_api COMMAND test_wal_api)
+
+
 
