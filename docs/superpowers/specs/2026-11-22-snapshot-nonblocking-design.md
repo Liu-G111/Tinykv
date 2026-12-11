@@ -1,7 +1,7 @@
 # 非阻塞快照与 SSTable 文件生命周期设计
 
 - 日期：2026-11-22
-- 状态：待确认
+- 状态：已实现（2026-12-11）
 - 范围：主节点全量快照、SSTable 文件生命周期、快照与 WAL 增量的衔接
 - 代码基线：`219d91c feat: Windows cross-platform support`
 

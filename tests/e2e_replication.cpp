@@ -332,6 +332,13 @@ int main()
         slave2.Stop();
         master_client.Close();
         master.Stop();
+
+        // 正常结束后不应残留快照临时目录
+        std::error_code ec;
+        CHECK(!std::filesystem::exists(master_dir + "/snapshots", ec) ||
+              std::filesystem::is_empty(master_dir + "/snapshots", ec));
+        CHECK(!std::filesystem::exists(slave_dir + "/snapshots", ec) ||
+              std::filesystem::is_empty(slave_dir + "/snapshots", ec));
     }
 
     test::remove_dir(base);
