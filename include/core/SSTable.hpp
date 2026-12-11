@@ -51,6 +51,7 @@ namespace core
         std::map<std::string, DataBlock> index_blocks_; // 稀疏索引块
         std::vector<std::string> bloom_filter_;         // 简单布隆过滤器实现
         mutable std::mutex mutex_;
+        bool owned_ = false; // 是否由本对象负责删除文件（最后一个引用释放时删除）
 
         //
         bool load_metadata();
@@ -66,6 +67,10 @@ namespace core
 
         // 从文件加载
         bool load();
+
+        // 文件所有权：为 true 时，最后一个 shared_ptr 析构会删除文件
+        void set_owned(bool owned) { owned_ = owned; }
+        bool owned() const { return owned_; }
 
         // 查找键对应的值
         std::optional<std::string> get(const std::string &key) const;
@@ -130,6 +135,10 @@ namespace core
 
         // 获取该层级所有SSTable
         const std::vector<std::shared_ptr<SSTable>> &sstables() const { return sstables_; }
+
+        // 加锁复制当前层级的 SSTable 列表（供快照捕获使用，避免持锁做 IO）
+        std::vector<std::shared_ptr<SSTable>> snapshot_tables() const;
+
 
         // 清空所有SSTable
         void clear();

@@ -16,6 +16,17 @@ SSTable::SSTable(const std::string &file_path)
 
 SSTable::~SSTable()
 {
+    // 文件生命周期由最后一个 shared_ptr 拥有者决定。
+    // 删除失败只记录日志，不抛异常（析构中抛异常会 terminate）。
+    if (owned_)
+    {
+        std::error_code ec;
+        std::filesystem::remove(file_path_, ec);
+        if (ec)
+        {
+            std::cerr << "[SSTable] Failed to remove " << file_path_ << ": " << ec.message() << std::endl;
+        }
+    }
 }
 
 bool SSTable::load_metadata()
@@ -194,7 +205,8 @@ std::shared_ptr<SSTable> SSTable::Create_from_MemTable(const std::string &file_p
     auto sstable = std::make_shared<SSTable>(file_path);
     sstable->metadata_ = metadata;
     sstable->index_blocks_[block.first_key] = block;
-    
+    sstable->set_owned(true);
+
     return sstable;
 }
 
@@ -449,7 +461,8 @@ SSTableManager::SSTableManager(int level, size_t max_size)
 void SSTableManager::add_sstable(const std::shared_ptr<SSTable> &sstable)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
+    sstable->set_owned(true); // 交给引用计数管理文件生命周期
     sstables_.push_back(sstable);
     total_size_ += sstable->file_size();
     
@@ -464,15 +477,15 @@ void SSTableManager::add_sstable(const std::shared_ptr<SSTable> &sstable)
 void SSTableManager::remove_sstable(const std::shared_ptr<SSTable> &sstable)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     auto it = std::find(sstables_.begin(), sstables_.end(), sstable);
-    if (it != sstables_.end()) {
+    if (it != sstables_.end())
+    {
+        // 先记账再移除：文件此时一定还存在（本函数持有引用）
         total_size_ -= (*it)->file_size();
-        std::string file_path = (*it)->file_path(); // 先保存文件路径
+        // 只从层级移除，不删文件；文件由最后一个 shared_ptr 析构负责删除，
+        // 这样快照/读者持有引用时文件不会消失。
         sstables_.erase(it);
-        
-        // 删除文件
-        std::filesystem::remove(file_path);
     }
 }
 
@@ -556,15 +569,18 @@ bool SSTableManager::should_compact() const
     return total_size_ > max_size_;
 }
 
+std::vector<std::shared_ptr<SSTable>> SSTableManager::snapshot_tables() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sstables_;
+}
+
 void SSTableManager::clear()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    // 删除所有文件
-    for (const auto &sstable : sstables_) {
-        std::filesystem::remove(sstable->file_path());
-    }
-    
+
+    // 只清空层级；文件由各 SSTable 的最后引用析构时删除，
+    // 因此仍持有引用的快照/读者不会读到已删除的文件。
     sstables_.clear();
     total_size_ = 0;
 }

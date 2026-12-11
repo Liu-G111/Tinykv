@@ -57,3 +57,6 @@ else()
 endif()
 
 add_subdirectory(example)
+
+enable_testing()
+add_subdirectory(tests)

@@ -9,3 +9,4 @@ server_out.txt
 sout.txt
 stress_test.ps1
 do_build.sh
+.workbuddy/

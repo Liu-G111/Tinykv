@@ -1,0 +1,3 @@
+add_executable(test_sstable_lifecycle test_sstable_lifecycle.cpp)
+target_link_libraries(test_sstable_lifecycle PRIVATE tinykv)
+add_test(NAME sstable_lifecycle COMMAND test_sstable_lifecycle)
