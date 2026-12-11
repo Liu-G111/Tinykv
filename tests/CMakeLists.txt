@@ -6,3 +6,8 @@ add_executable(test_memtable_rotation test_memtable_rotation.cpp)
 target_link_libraries(test_memtable_rotation PRIVATE tinykv)
 add_test(NAME memtable_rotation COMMAND test_memtable_rotation)
 
+add_executable(test_sequence_recovery test_sequence_recovery.cpp)
+target_link_libraries(test_sequence_recovery PRIVATE tinykv)
+add_test(NAME sequence_recovery COMMAND test_sequence_recovery)
+
+

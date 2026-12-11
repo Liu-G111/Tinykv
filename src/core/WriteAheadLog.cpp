@@ -273,4 +273,35 @@ std::vector<WALEntry> WriteAheadLog::GetEntriesFromTimestamp(uint64_t timestamp)
     return entries;
 }
 
+std::vector<WALEntry> WriteAheadLog::GetEntriesFromSequence(uint64_t next_seq)
+{
+    std::vector<WALEntry> entries;
+    std::ifstream file(log_file_path_, std::ios::binary);
+
+    if (!file.is_open()) {
+        return entries;
+    }
+
+    while (true) {
+        uint32_t entry_size = 0;
+        if (!file.read(reinterpret_cast<char*>(&entry_size), sizeof(uint32_t))) {
+            break;
+        }
+
+        std::string entry_data;
+        entry_data.resize(entry_size);
+        if (!file.read(&entry_data[0], entry_size)) {
+            break;
+        }
+
+        WALEntry entry = WALEntry::deserialize(entry_data);
+        if (entry.timestamp >= next_seq) {
+            entries.push_back(std::move(entry));
+        }
+    }
+
+    file.close();
+    return entries;
+}
+
 }  // namespace core

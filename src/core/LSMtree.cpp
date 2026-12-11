@@ -125,32 +125,48 @@ namespace core
                 }
 
                 // 遍历目录中的所有SSTable文件
-                int file_count = 0;
+                // 按文件名（数值）升序加载，保证 L0 的创建顺序；
+                // get() 从 rbegin() 扫描时才能先看到更新的表。
+                std::vector<std::filesystem::path> sst_paths;
                 for (const auto &entry : std::filesystem::directory_iterator(level_dir))
                 {
                     if (entry.path().extension() == ".sst")
                     {
-                        file_count++;
-                        //std::cerr << "[LSMtree] Found SST file: " << entry.path().string() << std::endl;
-                        auto sstable = std::make_shared<SSTable>(entry.path().string());
-                        if (sstable->load())
-                        {
-                            // std::cerr << "[LSMtree] Loaded SST file: " << entry.path().string() << std::endl;
-                            sstable_levels_[i]->add_sstable(sstable);
+                        sst_paths.push_back(entry.path());
+                    }
+                }
+                std::sort(sst_paths.begin(), sst_paths.end(),
+                          [](const std::filesystem::path &a, const std::filesystem::path &b)
+                          {
+                              auto to_num = [](const std::filesystem::path &p) -> uint64_t
+                              {
+                                  try
+                                  {
+                                      return std::stoull(p.stem().string());
+                                  }
+                                  catch (const std::exception &)
+                                  {
+                                      return 0;
+                                  }
+                              };
+                              return to_num(a) < to_num(b);
+                          });
 
-                            // 更新序列号为SSTable中的最大时间戳
-                            if (sstable->metadata().timestamp > sequence_num_)
-                            {
-                                sequence_num_ = sstable->metadata().timestamp;
-                            }
-                        }
-                        else
+                for (const auto &path : sst_paths)
+                {
+                    auto sstable = std::make_shared<SSTable>(path.string());
+                    if (sstable->load())
+                    {
+                        sstable_levels_[i]->add_sstable(sstable);
+
+                        // 序列号必须严格大于已有时间戳：max(seq, ts + 1)
+                        // 否则重启后会复用已有 ts，产生版本序冲突
+                        if (sstable->metadata().timestamp + 1 > sequence_num_.load())
                         {
-                            // std::cerr << "[LSMtree] Failed to load SST file: " << entry.path().string() << std::endl;
+                            sequence_num_.store(sstable->metadata().timestamp + 1);
                         }
                     }
                 }
-                // std::cerr << "[LSMtree] Found " << file_count << " SST files in level " << i << std::endl;
             }
             return true;
         }
@@ -180,10 +196,10 @@ namespace core
                 memtable_manager_->Remove(entry.key, timestamp);
             }
 
-            // 更新序列号
-            if (timestamp > sequence_num_)
+            // 更新序列号：必须严格大于已有时间戳
+            if (timestamp + 1 > sequence_num_.load())
             {
-                sequence_num_ = timestamp;
+                sequence_num_.store(timestamp + 1);
             }
         }
 

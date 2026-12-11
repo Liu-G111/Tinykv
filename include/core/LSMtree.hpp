@@ -139,6 +139,9 @@ namespace core
         // 分配一个严格递增的 SSTable 文件时间戳（同一时钟 tick 内也不会重复）
         uint64_t next_file_timestamp();
 
+        // 下一条待分配的序列号（快照点语义：快照包含 ts < next_sequence 的写入）
+        uint64_t next_sequence() const { return sequence_num_.load(); }
+
         // 状态
         LSMstate state() const { return state_; }
         bool is_running() const { return state_ == LSMstate::RUNNING; }

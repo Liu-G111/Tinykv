@@ -75,5 +75,8 @@ namespace core
         size_t GetCurrentOffset() const { return file_size_; }
         std::vector<WALEntry> GetEntriesFromOffset(size_t offset);
         std::vector<WALEntry> GetEntriesFromTimestamp(uint64_t timestamp);
+
+        // 返回 timestamp >= next_seq 的条目（next_seq 为"下一条需要发送的序列号"）
+        std::vector<WALEntry> GetEntriesFromSequence(uint64_t next_seq);
     };
 } // namespace core
