@@ -97,6 +97,12 @@ namespace core
             {
                 std::filesystem::create_directories(config_.data_dir + "/level" + std::to_string(i));
             }
+
+            // 快照临时目录不参与数据恢复：启动时清理残留（进程崩溃留下的）
+            std::error_code ec;
+            std::filesystem::remove_all(config_.data_dir + "/snapshots", ec);
+            std::filesystem::create_directories(config_.data_dir + "/snapshots", ec);
+
             return true;
         }
         catch (const std::exception &e)
@@ -919,6 +925,104 @@ namespace core
         capture.owner = nullptr;
     }
 
+    bool LSMtree::WriteSnapshotMetadata(const std::string &dir, uint64_t sequence)
+    {
+        std::ofstream metadata_file(dir + "/snapshot.metadata");
+        if (!metadata_file.is_open())
+        {
+            std::cerr << "[Snapshot] Failed to create metadata file in " << dir << std::endl;
+            return false;
+        }
+
+        // sequence_number 表示"下一条待分配序列号"：快照包含 ts < 它的所有写入
+        metadata_file << "format_version: 2" << std::endl;
+        metadata_file << "sequence_number: " << sequence << std::endl;
+        metadata_file << "timestamp: "
+                      << std::chrono::system_clock::now().time_since_epoch().count() << std::endl;
+        metadata_file << "level_count: " << config_.max_levels << std::endl;
+
+        // 逐层统计快照目录里的实际文件数（不是内存状态，供从库对齐）
+        for (int i = 0; i < config_.max_levels; ++i)
+        {
+            const std::string level_dir = dir + "/level" + std::to_string(i);
+            size_t count = 0;
+            std::error_code ec;
+            if (std::filesystem::exists(level_dir, ec))
+            {
+                for (const auto &entry : std::filesystem::directory_iterator(level_dir, ec))
+                {
+                    if (entry.path().extension() == ".sst")
+                    {
+                        ++count;
+                    }
+                }
+            }
+            metadata_file << "level" << i << "_tables: " << count << std::endl;
+        }
+
+        metadata_file.close();
+        return true;
+    }
+
+    bool LSMtree::WriteMemTableDump(const std::string &dir, const std::vector<Entry> &entries)
+    {
+        if (entries.empty())
+        {
+            return true;
+        }
+
+        // 必须按 key 去重并保留最高 ts，否则同一 key 的旧版本可能排在前面，
+        // SSTable::get() 会返回旧值
+        std::vector<Entry> sorted = entries;
+        std::sort(sorted.begin(), sorted.end());
+        auto last = std::unique(sorted.begin(), sorted.end(),
+                                [](const Entry &a, const Entry &b) { return a.key == b.key; });
+        sorted.erase(last, sorted.end());
+
+        std::error_code ec;
+        std::filesystem::create_directories(dir + "/level0", ec);
+
+        const std::string path = dir + "/level0/snapshot_mem_" +
+                                 std::to_string(next_file_timestamp()) + ".sst";
+        auto dump = SSTable::Create_from_MemTable(path, sorted, 0);
+        if (!dump)
+        {
+            std::cerr << "[Snapshot] Failed to write memtable dump to " << path << std::endl;
+            return false;
+        }
+        // 文件必须留在快照目录，不能随对象析构被删掉
+        dump->set_owned(false);
+        return true;
+    }
+
+    bool LSMtree::ReadSnapshotSequence(const std::string &dir, uint64_t *out_sequence)
+    {
+        std::ifstream metadata_file(dir + "/snapshot.metadata");
+        if (!metadata_file.is_open())
+        {
+            return false;
+        }
+
+        const std::string prefix = "sequence_number: ";
+        std::string line;
+        while (std::getline(metadata_file, line))
+        {
+            if (line.rfind(prefix, 0) == 0)
+            {
+                try
+                {
+                    *out_sequence = std::stoull(line.substr(prefix.size()));
+                }
+                catch (const std::exception &)
+                {
+                    return false;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool LSMtree::CreateSnapshot(const std::string &snapshot_path)
     {
         // 备份接口：捕获后把表复制/硬链接到目标目录（复制链路不用它，直接流式发送）
@@ -931,10 +1035,11 @@ namespace core
 
         try
         {
-            std::filesystem::create_directories(snapshot_path);
+            std::error_code ec;
+            std::filesystem::create_directories(snapshot_path, ec);
             for (int i = 0; i < config_.max_levels; ++i)
             {
-                std::filesystem::create_directories(snapshot_path + "/level" + std::to_string(i));
+                std::filesystem::create_directories(snapshot_path + "/level" + std::to_string(i), ec);
             }
 
             for (const auto &captured : capture->tables)
@@ -943,7 +1048,7 @@ namespace core
                 const std::string dst_path = snapshot_path + "/level" + std::to_string(captured.level) +
                                               "/" + std::filesystem::path(src_path).filename().string();
 
-                std::error_code ec;
+                ec.clear();
                 std::filesystem::create_hard_link(src_path, dst_path, ec);
                 if (ec)
                 {
@@ -954,35 +1059,20 @@ namespace core
                     {
                         std::cerr << "[Snapshot] Failed to copy file " << src_path << ": "
                                   << ec.message() << std::endl;
-                        std::filesystem::remove_all(snapshot_path);
+                        std::error_code ignore;
+                        std::filesystem::remove_all(snapshot_path, ignore);
                         return false;
                     }
                 }
             }
 
-            std::string metadata_path = snapshot_path + "/snapshot.metadata";
-            std::ofstream metadata_file(metadata_path);
-            if (!metadata_file.is_open())
+            if (!WriteMemTableDump(snapshot_path, capture->memtable_entries) ||
+                !WriteSnapshotMetadata(snapshot_path, capture->sequence))
             {
-                std::cerr << "[Snapshot] Failed to create metadata file" << std::endl;
-                std::filesystem::remove_all(snapshot_path);
+                std::error_code ignore;
+                std::filesystem::remove_all(snapshot_path, ignore);
                 return false;
             }
-            metadata_file << "format_version: 2" << std::endl;
-            metadata_file << "sequence_number: " << capture->sequence << std::endl;
-            metadata_file << "timestamp: "
-                          << std::chrono::system_clock::now().time_since_epoch().count() << std::endl;
-            metadata_file << "level_count: " << config_.max_levels << std::endl;
-            std::vector<size_t> per_level(config_.max_levels, 0);
-            for (const auto &captured : capture->tables)
-            {
-                per_level[captured.level]++;
-            }
-            for (int i = 0; i < config_.max_levels; ++i)
-            {
-                metadata_file << "level" << i << "_tables: " << per_level[i] << std::endl;
-            }
-            metadata_file.close();
 
             std::cerr << "[Snapshot] Snapshot created successfully at " << snapshot_path << std::endl;
             return true;
@@ -990,8 +1080,8 @@ namespace core
         catch (const std::exception &e)
         {
             std::cerr << "[Snapshot] Failed to create snapshot: " << e.what() << std::endl;
-            std::error_code ec;
-            std::filesystem::remove_all(snapshot_path, ec);
+            std::error_code ignore;
+            std::filesystem::remove_all(snapshot_path, ignore);
             return false;
         }
     }

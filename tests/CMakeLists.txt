@@ -22,6 +22,11 @@ add_executable(test_snapshot_capture test_snapshot_capture.cpp)
 target_link_libraries(test_snapshot_capture PRIVATE tinykv)
 add_test(NAME snapshot_capture COMMAND test_snapshot_capture)
 
+add_executable(test_snapshot_materialize test_snapshot_materialize.cpp)
+target_link_libraries(test_snapshot_materialize PRIVATE tinykv)
+add_test(NAME snapshot_materialize COMMAND test_snapshot_materialize)
+
+
 
 
 
