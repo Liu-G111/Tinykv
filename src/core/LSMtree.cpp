@@ -557,8 +557,16 @@ namespace core
             memtable_manager_->remove_immutable_memtable(rotation.id);
         }
 
-        // Task 5 会把它替换为 TryTruncateWAL()
-        wal_->clear();
+        // 推进刷盘水位后再尝试条件截断
+        if (!rotation.entries.empty())
+        {
+            int64_t prev = flushed_through_.load();
+            while (static_cast<int64_t>(max_ts) > prev &&
+                   !flushed_through_.compare_exchange_weak(prev, static_cast<int64_t>(max_ts)))
+            {
+            }
+        }
+        TryTruncateWAL();
 
         if (out_max_ts)
         {
@@ -569,7 +577,7 @@ namespace core
 
     void LSMtree::drain_immutable_memtables()
     {
-        while (!stop_background_thread_)
+        while (true)
         {
             std::optional<MemTableRotation> rotation;
             {
@@ -588,6 +596,65 @@ namespace core
                 break;
             }
         }
+    }
+
+    uint64_t LSMtree::PinWAL(uint64_t seq)
+    {
+        std::lock_guard<std::mutex> lock(wal_pin_mutex_);
+        uint64_t pin = next_pin_id_++;
+        wal_pins_[pin] = seq;
+        return pin;
+    }
+
+    void LSMtree::UpdateWALPin(uint64_t pin, uint64_t seq)
+    {
+        std::lock_guard<std::mutex> lock(wal_pin_mutex_);
+        auto it = wal_pins_.find(pin);
+        if (it != wal_pins_.end())
+        {
+            it->second = seq;
+        }
+    }
+
+    void LSMtree::UnpinWAL(uint64_t pin)
+    {
+        std::lock_guard<std::mutex> lock(wal_pin_mutex_);
+        wal_pins_.erase(pin);
+    }
+
+    bool LSMtree::TryTruncateWAL()
+    {
+        // 检查与截断在同一把锁下完成，避免 TOCTOU
+        std::lock_guard<std::mutex> lock(wal_pin_mutex_);
+
+        const uint64_t last = wal_->last_sequence();
+        if (wal_->entry_count() == 0)
+        {
+            return true;
+        }
+
+        // 条件一：WAL 中的每一条都已经落到已安装的 SSTable
+        if (static_cast<int64_t>(last) > flushed_through_.load())
+        {
+            return false;
+        }
+
+        // 条件二：没有快照/从库还需要这些条目
+        if (!wal_pins_.empty())
+        {
+            uint64_t min_pin = UINT64_MAX;
+            for (const auto &kv : wal_pins_)
+            {
+                min_pin = std::min(min_pin, kv.second);
+            }
+            if (last >= min_pin)
+            {
+                return false;
+            }
+        }
+
+        // 有复制线程正在扫描时直接跳过本次截断，不等待
+        return wal_->TryClear();
     }
 
     bool LSMtree::compact_level(int level)

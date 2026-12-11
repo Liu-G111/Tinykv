@@ -14,5 +14,10 @@ add_executable(test_wal_api test_wal_api.cpp)
 target_link_libraries(test_wal_api PRIVATE tinykv)
 add_test(NAME wal_api COMMAND test_wal_api)
 
+add_executable(test_wal_retention test_wal_retention.cpp)
+target_link_libraries(test_wal_retention PRIVATE tinykv)
+add_test(NAME wal_retention COMMAND test_wal_retention)
+
+
 
 

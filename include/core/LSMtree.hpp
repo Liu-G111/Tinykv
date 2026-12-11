@@ -91,6 +91,14 @@ namespace core
 
         std::atomic<uint64_t> last_file_ts_{0}; // 已分配的最大文件时间戳
 
+        // WAL 保留区间（pin）：pin id -> 必须保留的最小 ts
+        // 必须在 wal_pin_mutex_ 下访问
+        std::mutex wal_pin_mutex_;
+        std::map<uint64_t, uint64_t> wal_pins_;
+        uint64_t next_pin_id_ = 1;
+        // 已进入已安装 SSTable 的最大 ts；-1 表示还没有任何数据落盘
+        std::atomic<int64_t> flushed_through_{-1};
+
     public:
         // LSMtree(const std::string &config_file);
 
@@ -141,6 +149,14 @@ namespace core
 
         // 下一条待分配的序列号（快照点语义：快照包含 ts < next_sequence 的写入）
         uint64_t next_sequence() const { return sequence_num_.load(); }
+
+        // WAL 保留区间：seq 是必须保留的最小 ts（含）
+        uint64_t PinWAL(uint64_t seq);
+        void UpdateWALPin(uint64_t pin, uint64_t seq);
+        void UnpinWAL(uint64_t pin);
+
+        // 原子地判断并截断 WAL：只有"全部落盘"且"无 pin 需要"时才清空
+        bool TryTruncateWAL();
 
         // 状态
         LSMstate state() const { return state_; }
