@@ -1088,188 +1088,201 @@ namespace core
 
     bool LSMtree::LoadSnapshot(const std::string &snapshot_path)
     {
-        std::cerr << "Loading snapshot from " << snapshot_path << std::endl;
-        // std::cerr << "[Snapshot] Step 1: Checking snapshot directory existence" << std::endl;
+        return LoadSnapshot(snapshot_path, nullptr);
+    }
 
-        // 检查快照目录是否存在
-        if (!std::filesystem::exists(snapshot_path))
+    bool LSMtree::LoadSnapshot(const std::string &snapshot_path, uint64_t *out_sequence)
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+
+        if (!fs::exists(snapshot_path, ec))
         {
             std::cerr << "[Snapshot] Snapshot directory does not exist: " << snapshot_path << std::endl;
             return false;
         }
 
-        // std::cerr << "[Snapshot] Step 2: Stopping background threads" << std::endl;
-        // 1. 停止后台线程
+        struct PendingTable
+        {
+            int level;
+            fs::path path;
+        };
+        std::vector<PendingTable> pending;
+
+        auto numeric_stem = [](const fs::path &p) -> uint64_t
+        {
+            const std::string stem = p.stem().string();
+            try
+            {
+                return std::stoull(stem);
+            }
+            catch (const std::exception &)
+            {
+                return 0;
+            }
+        };
+
+        for (int level = 0; level < config_.max_levels; ++level)
+        {
+            const fs::path level_dir = fs::path(snapshot_path) / ("level" + std::to_string(level));
+            if (!fs::exists(level_dir, ec))
+            {
+                continue;
+            }
+
+            std::vector<fs::path> files;
+            for (const auto &entry : fs::directory_iterator(level_dir, ec))
+            {
+                if (entry.path().extension() == ".sst")
+                {
+                    files.push_back(entry.path());
+                }
+            }
+            std::sort(files.begin(), files.end(), [&](const fs::path &a, const fs::path &b)
+                      { return numeric_stem(a) < numeric_stem(b); });
+
+            for (const auto &file : files)
+            {
+                SSTable probe(file.string());
+                if (!probe.load())
+                {
+                    std::cerr << "[Snapshot] Corrupted snapshot file: " << file.string() << std::endl;
+                    return false;
+                }
+                pending.push_back(PendingTable{level, file});
+            }
+        }
+
+        uint64_t sequence = 0;
+        const bool has_metadata = ReadSnapshotSequence(snapshot_path, &sequence);
+
         stop_background_thread_ = true;
         flush_cv_.notify_one();
         compaction_cv_.notify_one();
-
         if (flush_thread_.joinable())
         {
-            // std::cerr << "[Snapshot] Waiting for flush thread to join" << std::endl;
             flush_thread_.join();
-            // std::cerr << "[Snapshot] Flush thread joined" << std::endl;
         }
         if (compaction_thread_.joinable())
         {
-            // std::cerr << "[Snapshot] Waiting for compaction thread to join" << std::endl;
             compaction_thread_.join();
-            // std::cerr << "[Snapshot] Compaction thread joined" << std::endl;
         }
 
-        std::lock_guard<std::mutex> lock(operation_mutex_);
-
-        // std::cerr << "[Snapshot] Step 3: Cleaning up data directory" << std::endl;
-        // 2. 完全清理数据目录并重建目录结构
-        try
         {
-            if (std::filesystem::exists(config_.data_dir))
-            {
-                // std::cerr << "[Snapshot] Removing existing data directory: " << config_.data_dir << std::endl;
-                std::filesystem::remove_all(config_.data_dir);
-                // std::cerr << "[Snapshot] Data directory removed" << std::endl;
-            }
-            std::cerr << "[Snapshot] Creating new data directory: " << config_.data_dir << std::endl;
-            std::filesystem::create_directories(config_.data_dir);
-            std::cerr << "[Snapshot] Data directory created" << std::endl;
+            std::lock_guard<std::mutex> lock(operation_mutex_);
 
-            // 重新创建层级目录
+            for (auto &level : sstable_levels_)
+            {
+                level->clear();
+            }
+            sstable_levels_.clear();
+            memtable_manager_ = std::make_shared<MemTableManager>(config_.memtable_max_size);
+
             for (int i = 0; i < config_.max_levels; ++i)
             {
-                std::string level_dir = config_.data_dir + "/level" + std::to_string(i);
-                // std::cerr << "[Snapshot] Creating level directory: " << level_dir << std::endl;
-                std::filesystem::create_directories(level_dir);
-                // std::cerr << "[Snapshot] Level directory created: " << level_dir << std::endl;
+                fs::remove_all(config_.data_dir + "/level" + std::to_string(i), ec);
+                fs::create_directories(config_.data_dir + "/level" + std::to_string(i), ec);
             }
-        }
-        catch (const std::exception &e)
-        {
-            std::cerr << "[Snapshot] Failed to clean up data directory: " << e.what() << std::endl;
-            return false;
-        }
 
-        // std::cerr << "[Snapshot] Step 4: Clearing current state" << std::endl;
-        // 3. 清空当前状态
-        memtable_manager_ = std::make_shared<MemTableManager>(config_.memtable_max_size);
-        sstable_levels_.clear();
-        sequence_num_.store(0);
-
-        // std::cerr << "[Snapshot] Step 5: Reinitializing SSTable levels" << std::endl;
-        // 重新初始化SSTable层级
-        for (int i = 0; i < config_.max_levels; ++i)
-        {
-            size_t level_max_size = config_.level_base_size * std::pow(config_.level_multiplier, i);
-            sstable_levels_.push_back(std::make_shared<SSTableManager>(i, level_max_size));
-        }
-
-        // std::cerr << "[Snapshot] Step 6: Loading SSTable files from snapshot" << std::endl;
-        // 4. 加载快照中的SSTable文件
-        for (int i = 0; i < config_.max_levels; ++i)
-        {
-            std::string level_dir = snapshot_path + "/level" + std::to_string(i);
-            if (std::filesystem::exists(level_dir))
+            for (int i = 0; i < config_.max_levels; ++i)
             {
-                std::cerr << "[Snapshot] Checking level directory in snapshot: " << level_dir << std::endl;
-                int file_count = 0;
-                for (const auto &entry : std::filesystem::directory_iterator(level_dir))
+                size_t level_max_size = static_cast<size_t>(
+                    config_.level_base_size * std::pow(config_.level_multiplier, i));
+                sstable_levels_.push_back(std::make_shared<SSTableManager>(i, level_max_size));
+            }
+
+            uint64_t max_ts = 0;
+            bool any_table = false;
+            for (const auto &item : pending)
+            {
+                const std::string dst_path = config_.data_dir + "/level" + std::to_string(item.level) +
+                                              "/" + item.path.filename().string();
+                ec.clear();
+                fs::copy_file(item.path, dst_path, fs::copy_options::overwrite_existing, ec);
+                if (ec)
                 {
-                    if (entry.path().extension() == ".sst")
-                    {
-                        file_count++;
-                        std::cerr << "[Snapshot] Found SST file in snapshot: " << entry.path().string() << std::endl;
-                        // 复制文件到数据目录
-                        std::string src_path = entry.path().string();
-                        std::string dst_path = config_.data_dir + "/level" + std::to_string(i) + "/" + entry.path().filename().string();
-                        std::cerr << "[Snapshot] Copying file from " << src_path << " to " << dst_path << std::endl;
-                        std::filesystem::copy_file(src_path, dst_path, std::filesystem::copy_options::overwrite_existing);
-                        std::cerr << "[Snapshot] File copied successfully" << std::endl;
-
-                        // 加载SSTable
-                        auto sstable = std::make_shared<SSTable>(dst_path);
-                        if (sstable->load())
-                        {
-                            std::cerr << "[Snapshot] SSTable loaded successfully: " << dst_path << std::endl;
-                            sstable_levels_[i]->add_sstable(sstable);
-
-                            // 更新序列号
-                            if (sstable->metadata().timestamp > sequence_num_)
-                            {
-                                sequence_num_ = sstable->metadata().timestamp;
-                            }
-                        }
-                        else
-                        {
-                            std::cerr << "[Snapshot] Failed to load SSTable: " << dst_path << std::endl;
-                        }
-                    }
+                    std::cerr << "[Snapshot] Failed to copy " << item.path.string() << ": "
+                              << ec.message() << std::endl;
+                    return false;
                 }
-                std::cerr << "[Snapshot] Found " << file_count << " SST files in level " << i << " of snapshot" << std::endl;
-            }
-            else
-            {
-                std::cerr << "[Snapshot] Level directory does not exist in snapshot: " << level_dir << std::endl;
-            }
-        }
 
-        // std::cerr << "[Snapshot] Step 7: Reading snapshot metadata" << std::endl;
-        // 5. 读取快照元数据
-        std::string metadata_path = snapshot_path + "/snapshot.metadata";
-        if (std::filesystem::exists(metadata_path))
-        {
-            std::cerr << "[Snapshot] Reading metadata from: " << metadata_path << std::endl;
-            std::ifstream metadata_file(metadata_path);
-            if (metadata_file.is_open())
-            {
-                std::string line;
-                while (std::getline(metadata_file, line))
+                auto sstable = std::make_shared<SSTable>(dst_path);
+                if (!sstable->load())
                 {
-                    if (line.substr(0, 16) == "sequence_number: ")
-                    {
-                        uint64_t seq_num = std::stoull(line.substr(16));
-                        if (seq_num > sequence_num_)
-                        {
-                            sequence_num_ = seq_num;
-                        }
-                    }
+                    std::cerr << "[Snapshot] Failed to load " << dst_path << std::endl;
+                    return false;
                 }
-                metadata_file.close();
-                std::cerr << "[Snapshot] Metadata read successfully" << std::endl;
+                sstable_levels_[static_cast<size_t>(item.level)]->add_sstable(sstable);
+
+                any_table = true;
+                max_ts = std::max(max_ts, sstable->metadata().timestamp);
             }
-            else
+
+            if (!has_metadata)
             {
-                std::cerr << "[Snapshot] Failed to open metadata file: " << metadata_path << std::endl;
+                sequence = any_table ? max_ts + 1 : 0;
+                std::cerr << "[Snapshot] snapshot.metadata missing, falling back to sequence "
+                          << sequence << std::endl;
+            }
+
+            sequence_num_.store(sequence);
+
+            if (wal_)
+            {
+                wal_->reset();
             }
         }
-        else
-        {
-            std::cerr << "[Snapshot] Metadata file does not exist: " << metadata_path << std::endl;
-        }
 
-        // std::cerr << "[Snapshot] Step 8: Resetting WAL" << std::endl;
-        // 6. 重置WAL
-        wal_ = std::make_shared<WriteAheadLog>(config_.data_dir + "/wal.log");
-        std::cerr << "[Snapshot] WAL reset successfully" << std::endl;
-
-        // std::cerr << "[Snapshot] Step 9: Restarting background threads" << std::endl;
-        // 7. 重新启动后台线程
         stop_background_thread_ = false;
         flush_thread_ = std::thread(&LSMtree::flush_background_task, this);
         compaction_thread_ = std::thread(&LSMtree::compaction_background_task, this);
-        std::cerr << "[Snapshot] Background threads restarted" << std::endl;
 
-        std::cerr << "[Snapshot] Snapshot loaded successfully from " << snapshot_path << std::endl;
+        if (out_sequence != nullptr)
+        {
+            *out_sequence = sequence;
+        }
+
+        std::cerr << "[Snapshot] Snapshot loaded from " << snapshot_path
+                  << ", sequence=" << sequence << std::endl;
         return true;
     }
 
-    bool LSMtree::LoadSnapshot(const std::string &snapshot_path, uint64_t *out_sequence)
+    bool LSMtree::ApplyReplicatedEntry(const WALEntry &entry)
     {
-        // 临时实现：Task 10 会替换为两阶段加载（先校验、再切换）并返回快照点
-        const bool ok = LoadSnapshot(snapshot_path);
-        if (ok && out_sequence != nullptr)
+        std::lock_guard<std::mutex> lock(operation_mutex_);
+
+        if (state_ != LSMstate::RUNNING)
         {
-            *out_sequence = next_sequence();
+            return false;
         }
-        return ok;
+
+        if (config_.enable_wal)
+        {
+            if (!wal_->append(entry))
+            {
+                return false;
+            }
+        }
+
+        if (entry.type == WALEntry::Type::PUT)
+        {
+            memtable_manager_->Put(entry.key, entry.value, entry.timestamp);
+        }
+        else
+        {
+            memtable_manager_->Remove(entry.key, entry.timestamp);
+        }
+
+        if (entry.timestamp + 1 > sequence_num_.load())
+        {
+            sequence_num_.store(entry.timestamp + 1);
+        }
+
+        if (memtable_manager_->should_flush())
+        {
+            flush_cv_.notify_one();
+        }
+        return true;
     }
 
     void LSMtree::SetReplicationManager(const std::shared_ptr<ReplicationManager> &replication_manager)

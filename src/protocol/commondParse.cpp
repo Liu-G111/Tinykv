@@ -141,6 +141,13 @@ void CommandProcessor::cmd_set(const protocol::Request &request, protocol::Respo
     const std::string &key = request.GetKey();
     const std::string &value = request.GetValue();
     
+    // 从库只读：复制写入走 ApplyReplicatedEntry，不经过命令层
+    if (replication_manager_ && replication_manager_->IsSlave()) {
+        response.SetStatus(protocol::ResponseStatus::ERROR);
+        response.SetMessage("READONLY You can't write against a read only replica.");
+        return;
+    }
+
     // 检查参数
     if (key.empty() || value.empty()) {
         response.SetStatus(protocol::ResponseStatus::ERROR);
@@ -190,6 +197,13 @@ void CommandProcessor::cmd_del(const protocol::Request &request, protocol::Respo
     // 获取键
     const std::string &key = request.GetKey();
     
+    // 从库只读
+    if (replication_manager_ && replication_manager_->IsSlave()) {
+        response.SetStatus(protocol::ResponseStatus::ERROR);
+        response.SetMessage("READONLY You can't write against a read only replica.");
+        return;
+    }
+
     // 检查参数
     if (key.empty()) {
         response.SetStatus(protocol::ResponseStatus::ERROR);

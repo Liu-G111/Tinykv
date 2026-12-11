@@ -208,5 +208,8 @@ namespace core
         bool WriteSnapshotMetadata(const std::string &dir, uint64_t sequence);
         bool WriteMemTableDump(const std::string &dir, const std::vector<Entry> &entries);
         bool ReadSnapshotSequence(const std::string &dir, uint64_t *out_sequence);
+
+        // 应用一条复制来的 WAL 条目：保留主库时间戳，不重新分配
+        bool ApplyReplicatedEntry(const WALEntry &entry);
     };
 }

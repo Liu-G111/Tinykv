@@ -949,20 +949,19 @@ namespace core
 
     void ReplicationManager::ReplayWALEntry(const WALEntry &entry)
     {
-        // 保留主库时间戳，避免主从版本序分叉（Task 10 改为 ApplyReplicatedEntry）
-        switch (entry.type)
+        // 保留主库时间戳，避免主从版本序分叉
+        if (entry.type != WALEntry::Type::PUT && entry.type != WALEntry::Type::DELETE)
         {
-        case WALEntry::Type::PUT:
-            storage_->Put(entry.key, entry.value);
-            break;
-        case WALEntry::Type::DELETE:
-            storage_->Remove(entry.key);
-            break;
-        default:
-            break;
+            return;
         }
 
-        replication_offset_ = entry.timestamp;
+        if (!storage_->ApplyReplicatedEntry(entry))
+        {
+            std::cerr << "[Replication] Failed to apply replicated entry ts=" << entry.timestamp << std::endl;
+        }
+
+        // 下一条期望的序列号
+        replication_offset_ = entry.timestamp + 1;
     }
 
     void ReplicationManager::SendSlaveHeartbeat()

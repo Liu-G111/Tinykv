@@ -37,6 +37,15 @@ add_executable(test_protocol test_protocol.cpp)
 target_link_libraries(test_protocol PRIVATE tinykv)
 add_test(NAME protocol COMMAND test_protocol)
 
+add_executable(test_slave_load test_slave_load.cpp)
+target_link_libraries(test_slave_load PRIVATE tinykv)
+add_test(NAME slave_load COMMAND test_slave_load)
+
+add_executable(test_readonly test_readonly.cpp)
+target_link_libraries(test_readonly PRIVATE tinykv)
+add_test(NAME readonly COMMAND test_readonly)
+
+
 
 
 
