@@ -17,6 +17,7 @@
 namespace core
 {
     class ReplicationManager; // 前向声明
+    class LSMtree;            // 前向声明
 
     struct LSMTreeConfig{
         size_t memtable_max_size = 64 * 1024 * 1024; // 64MB
@@ -41,6 +42,31 @@ namespace core
         CLOSED        // 已关闭
     };
 
+
+    // 快照捕获中的一个 SSTable 引用
+    struct CapturedTable
+    {
+        int level = 0;
+        std::shared_ptr<SSTable> table;
+    };
+
+    // 快照捕获结果：只能在内存中活着的这段时间里保证文件与 WAL 区间可用。
+    // move-only；析构时自动 EndSnapshot（释放 WAL pin），异常路径也不会漏。
+    struct SnapshotCapture
+    {
+        uint64_t sequence = 0;                    // S：快照包含 ts < S 的写入
+        uint64_t wal_pin = 0;                     // WAL 保留区间 id
+        std::vector<CapturedTable> tables;        // 各层 SSTable 的 shared_ptr
+        std::vector<Entry> memtable_entries;      // 未刷盘条目（active 轮转 + immutable）
+        LSMtree *owner = nullptr;                 // 释放 pin 时需要
+
+        SnapshotCapture() = default;
+        SnapshotCapture(const SnapshotCapture &) = delete;
+        SnapshotCapture &operator=(const SnapshotCapture &) = delete;
+        SnapshotCapture(SnapshotCapture &&other) noexcept;
+        SnapshotCapture &operator=(SnapshotCapture &&other) noexcept;
+        ~SnapshotCapture();
+    };
 
     // LSM树主类
     class LSMtree
@@ -165,6 +191,14 @@ namespace core
 
         // 复制相关
         std::shared_ptr<WriteAheadLog> GetWAL() const { return wal_; }
+
+        // 快照捕获：只在内存里做一次短临界区，不碰磁盘
+        // 返回空表示 LSMtree 不在 RUNNING 状态
+        std::optional<SnapshotCapture> BeginSnapshot();
+
+        // 释放快照 pin（幂等）：正常路径由 SnapshotCapture 析构调用
+        void EndSnapshot(SnapshotCapture &capture);
+
         bool CreateSnapshot(const std::string &snapshot_path);  // 创建快照
         bool LoadSnapshot(const std::string &snapshot_path);    // 从快照加载数据
     };

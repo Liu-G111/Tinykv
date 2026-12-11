@@ -686,8 +686,9 @@ namespace core
         }
 
         // 获取需要压缩的表
-        // 简化实现：压缩整个层级
-        auto sstables_to_compact = current_level->sstables();
+        // 简化实现：压缩整个层级。
+        // 用 snapshot_tables() 取拷贝，避免持有内部 vector 的引用被并发修改。
+        auto sstables_to_compact = current_level->snapshot_tables();
         if (sstables_to_compact.empty())
         {
             return true;
@@ -828,11 +829,101 @@ namespace core
         return stats;
     }
 
-    bool LSMtree::CreateSnapshot(const std::string &snapshot_path)
+    // ---- SnapshotCapture: move-only，析构自动释放 pin ----
+
+    SnapshotCapture::SnapshotCapture(SnapshotCapture &&other) noexcept
+        : sequence(other.sequence),
+          wal_pin(other.wal_pin),
+          tables(std::move(other.tables)),
+          memtable_entries(std::move(other.memtable_entries)),
+          owner(other.owner)
     {
-        std::unique_lock<std::mutex> lock(operation_mutex_);
+        other.wal_pin = 0;
+        other.owner = nullptr;
+    }
+
+    SnapshotCapture &SnapshotCapture::operator=(SnapshotCapture &&other) noexcept
+    {
+        if (this == &other)
+        {
+            return *this;
+        }
+        // 先释放自己已持有的 pin，避免覆盖后泄漏
+        if (owner != nullptr)
+        {
+            owner->EndSnapshot(*this);
+        }
+        sequence = other.sequence;
+        wal_pin = other.wal_pin;
+        tables = std::move(other.tables);
+        memtable_entries = std::move(other.memtable_entries);
+        owner = other.owner;
+        other.wal_pin = 0;
+        other.owner = nullptr;
+        return *this;
+    }
+
+    SnapshotCapture::~SnapshotCapture()
+    {
+        if (owner != nullptr)
+        {
+            owner->EndSnapshot(*this);
+        }
+    }
+
+    std::optional<SnapshotCapture> LSMtree::BeginSnapshot()
+    {
+        std::lock_guard<std::mutex> lock(operation_mutex_);
 
         if (state_ != LSMstate::RUNNING)
+        {
+            return std::nullopt;
+        }
+
+        SnapshotCapture capture;
+
+        // 先取旧 immutable 的条目，再轮转 active，
+        // 这样同一个 rotation 不会被复制两次
+        capture.memtable_entries = memtable_manager_->immutable_entries();
+
+        auto rotation = memtable_manager_->switch_memtable();
+        capture.memtable_entries.insert(capture.memtable_entries.end(),
+                                        rotation.entries.begin(), rotation.entries.end());
+
+        // 复制 SSTable 的 shared_ptr：文件在最后一个引用释放前不会消失
+        capture.tables.reserve(16);
+        for (int level = 0; level < config_.max_levels; ++level)
+        {
+            for (const auto &table : sstable_levels_[level]->snapshot_tables())
+            {
+                capture.tables.push_back(CapturedTable{level, table});
+            }
+        }
+
+        capture.sequence = sequence_num_.load();
+        capture.wal_pin = PinWAL(capture.sequence);
+        capture.owner = this;
+
+        return capture;
+    }
+
+    void LSMtree::EndSnapshot(SnapshotCapture &capture)
+    {
+        if (capture.wal_pin != 0)
+        {
+            UnpinWAL(capture.wal_pin);
+            capture.wal_pin = 0;
+        }
+        capture.tables.clear();
+        capture.memtable_entries.clear();
+        capture.owner = nullptr;
+    }
+
+    bool LSMtree::CreateSnapshot(const std::string &snapshot_path)
+    {
+        // 备份接口：捕获后把表复制/硬链接到目标目录（复制链路不用它，直接流式发送）
+        auto capture = BeginSnapshot();
+        if (!capture.has_value())
         {
             std::cerr << "[Snapshot] Failed to create snapshot: LSMtree not running" << std::endl;
             return false;
@@ -840,67 +931,58 @@ namespace core
 
         try
         {
-            // 1. 轮转 MemTable 并刷盘（释放锁做磁盘 IO，避免自死锁）
-            auto rotation = memtable_manager_->switch_memtable();
-            lock.unlock();
-            if (!rotation.entries.empty() && !flush_memtable(rotation))
-            {
-                std::cerr << "[Snapshot] Failed to flush memtable before snapshot" << std::endl;
-                return false;
-            }
-            lock.lock();
-
-            // 创建快照目录
             std::filesystem::create_directories(snapshot_path);
-
-            // 2. 复制所有SSTable文件
             for (int i = 0; i < config_.max_levels; ++i)
             {
-                auto level_dir = snapshot_path + "/level" + std::to_string(i);
-                std::filesystem::create_directories(level_dir);
+                std::filesystem::create_directories(snapshot_path + "/level" + std::to_string(i));
+            }
 
-                auto sstables = sstable_levels_[i]->sstables();
-                for (const auto &sstable : sstables)
+            for (const auto &captured : capture->tables)
+            {
+                const std::string src_path = captured.table->file_path();
+                const std::string dst_path = snapshot_path + "/level" + std::to_string(captured.level) +
+                                              "/" + std::filesystem::path(src_path).filename().string();
+
+                std::error_code ec;
+                std::filesystem::create_hard_link(src_path, dst_path, ec);
+                if (ec)
                 {
-                    std::string src_path = sstable->file_path();
-                    std::string dst_path = level_dir + "/" + std::filesystem::path(src_path).filename().string();
-                    try
+                    ec.clear();
+                    std::filesystem::copy_file(src_path, dst_path,
+                                               std::filesystem::copy_options::overwrite_existing, ec);
+                    if (ec)
                     {
-                        std::filesystem::copy_file(src_path, dst_path, std::filesystem::copy_options::overwrite_existing);
-                    }
-                    catch (const std::exception &e)
-                    {
-                        std::cerr << "[Snapshot] Failed to copy file " << src_path << ": " << e.what() << std::endl;
+                        std::cerr << "[Snapshot] Failed to copy file " << src_path << ": "
+                                  << ec.message() << std::endl;
                         std::filesystem::remove_all(snapshot_path);
                         return false;
                     }
                 }
             }
 
-            // 3. 生成快照元数据
             std::string metadata_path = snapshot_path + "/snapshot.metadata";
             std::ofstream metadata_file(metadata_path);
-            if (metadata_file.is_open())
-            {
-                metadata_file << "sequence_number: " << sequence_num_.load() << std::endl;
-                metadata_file << "timestamp: " << std::chrono::system_clock::now().time_since_epoch().count() << std::endl;
-                metadata_file << "level_count: " << config_.max_levels << std::endl;
-
-                // 记录每个层级的SSTable数量
-                for (int i = 0; i < config_.max_levels; ++i)
-                {
-                    // std::cerr << "level" << i << "_tables: " << sstable_levels_[i]->sstable_count() << std::endl;
-                    metadata_file << "level" << i << "_tables: " << sstable_levels_[i]->sstable_count() << std::endl;
-                }
-
-                metadata_file.close();
-            }
-            else
+            if (!metadata_file.is_open())
             {
                 std::cerr << "[Snapshot] Failed to create metadata file" << std::endl;
                 std::filesystem::remove_all(snapshot_path);
                 return false;
             }
+            metadata_file << "format_version: 2" << std::endl;
+            metadata_file << "sequence_number: " << capture->sequence << std::endl;
+            metadata_file << "timestamp: "
+                          << std::chrono::system_clock::now().time_since_epoch().count() << std::endl;
+            metadata_file << "level_count: " << config_.max_levels << std::endl;
+            std::vector<size_t> per_level(config_.max_levels, 0);
+            for (const auto &captured : capture->tables)
+            {
+                per_level[captured.level]++;
+            }
+            for (int i = 0; i < config_.max_levels; ++i)
+            {
+                metadata_file << "level" << i << "_tables: " << per_level[i] << std::endl;
+            }
+            metadata_file.close();
 
             std::cerr << "[Snapshot] Snapshot created successfully at " << snapshot_path << std::endl;
             return true;
@@ -908,14 +990,8 @@ namespace core
         catch (const std::exception &e)
         {
             std::cerr << "[Snapshot] Failed to create snapshot: " << e.what() << std::endl;
-            try
-            {
-                std::filesystem::remove_all(snapshot_path);
-            }
-            catch (const std::exception &ee)
-            {
-                std::cerr << "[Snapshot] Failed to clean up snapshot directory: " << ee.what() << std::endl;
-            }
+            std::error_code ec;
+            std::filesystem::remove_all(snapshot_path, ec);
             return false;
         }
     }

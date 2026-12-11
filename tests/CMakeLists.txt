@@ -18,6 +18,11 @@ add_executable(test_wal_retention test_wal_retention.cpp)
 target_link_libraries(test_wal_retention PRIVATE tinykv)
 add_test(NAME wal_retention COMMAND test_wal_retention)
 
+add_executable(test_snapshot_capture test_snapshot_capture.cpp)
+target_link_libraries(test_snapshot_capture PRIVATE tinykv)
+add_test(NAME snapshot_capture COMMAND test_snapshot_capture)
+
+
 
 
 
