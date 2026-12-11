@@ -75,8 +75,12 @@ namespace core
         void flush_background_task(); // 后台刷盘任务
         void compaction_background_task(); // 后台压缩任务
 
-        // 刷盘MemTable到SSTable
-        bool flush_memtable(const std::vector<Entry> &entries);
+        // 刷盘MemTable到SSTable（两段式：无锁建表 + 短锁安装）
+        // rotation 必须来自 MemTableManager 的 immutable 列表；安装后按 id 移除
+        bool flush_memtable(const MemTableRotation &rotation, uint64_t *out_max_ts = nullptr);
+
+        // 排空所有 immutable MemTable（每个 rotation 一张 L0 表）
+        void drain_immutable_memtables();
 
         // 合并压缩
         bool compact_level(int level);
@@ -84,6 +88,8 @@ namespace core
 
         // 生成SSTable文件名
         std::string generate_sstable_filename(int level, uint64_t timestamp);
+
+        std::atomic<uint64_t> last_file_ts_{0}; // 已分配的最大文件时间戳
 
     public:
         // LSMtree(const std::string &config_file);
@@ -129,6 +135,9 @@ namespace core
 
         // 配置
         const LSMTreeConfig &config() const { return config_; }
+
+        // 分配一个严格递增的 SSTable 文件时间戳（同一时钟 tick 内也不会重复）
+        uint64_t next_file_timestamp();
 
         // 状态
         LSMstate state() const { return state_; }

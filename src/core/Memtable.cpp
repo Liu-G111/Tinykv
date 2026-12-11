@@ -366,7 +366,7 @@ namespace core
 
         for (const auto &immutable : immutable_memtables_)
         {
-            for (const auto &entry : immutable)
+            for (const auto &entry : immutable.entries)
             {
                 if (entry.key == key)
                 {
@@ -402,7 +402,7 @@ namespace core
         // 扫描所有不可变MemTable（包括删除标记）
         for (const auto &immutable : immutable_memtables_)
         {
-            for (const auto &entry : immutable)
+            for (const auto &entry : immutable.entries)
             {
                 if (entry.key >= start_key && entry.key <= end_key)
                 {
@@ -442,21 +442,23 @@ namespace core
         return memtable_->MemoryUsage() >= max_size_;
     }
 
-    std::vector<Entry> MemTableManager::switch_memtable()
+    MemTableRotation MemTableManager::switch_memtable()
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
         // 扫描当前MemTable的所有条目（包括删除标记）
         auto entries = memtable_->scan_all("", "");
-        // std::cerr << "MemTableManager:: Switch memtable: " << entries.size() << " entries" << std::endl;
 
-        // 添加到不可变MemTable列表
-        immutable_memtables_.emplace_back(entries);
+        // 添加到不可变MemTable列表（FIFO），分配单调递增的轮转 id
+        MemTableRotation rotation;
+        rotation.id = next_rotation_id_++;
+        rotation.entries = std::move(entries);
+        immutable_memtables_.push_back(rotation);
 
         // 创建新的活跃MemTable
         memtable_ = std::make_unique<SkipListMemTable>();
 
-        return entries;
+        return rotation;
     }
 
     size_t MemTableManager::active_memtable_size() const
@@ -465,19 +467,55 @@ namespace core
         return memtable_->MemoryUsage();
     }
 
-    void MemTableManager::add_immutable_memtable(const std::vector<Entry> &entries)
+    void MemTableManager::remove_immutable_memtable(uint64_t id)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        immutable_memtables_.emplace_back(entries);
+        auto it = std::find_if(immutable_memtables_.begin(), immutable_memtables_.end(),
+                               [id](const MemTableRotation &r) { return r.id == id; });
+        if (it != immutable_memtables_.end())
+        {
+            immutable_memtables_.erase(it);
+        }
     }
 
-    void MemTableManager::remove_immutable_memtables(size_t index)
+    size_t MemTableManager::immutable_memtable_count() const
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (index < immutable_memtables_.size())
+        return immutable_memtables_.size();
+    }
+
+    bool MemTableManager::has_immutable() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return !immutable_memtables_.empty();
+    }
+
+    std::optional<MemTableRotation> MemTableManager::oldest_immutable() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (immutable_memtables_.empty())
         {
-            immutable_memtables_.erase(immutable_memtables_.begin() + index);
+            return std::nullopt;
         }
+        return immutable_memtables_.front();
+    }
+
+    std::vector<Entry> MemTableManager::immutable_entries() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        std::vector<Entry> result;
+        size_t total = 0;
+        for (const auto &rotation : immutable_memtables_)
+        {
+            total += rotation.entries.size();
+        }
+        result.reserve(total);
+        for (const auto &rotation : immutable_memtables_)
+        {
+            result.insert(result.end(), rotation.entries.begin(), rotation.entries.end());
+        }
+        return result;
     }
 
 } // namespace core

@@ -1,3 +1,8 @@
 add_executable(test_sstable_lifecycle test_sstable_lifecycle.cpp)
 target_link_libraries(test_sstable_lifecycle PRIVATE tinykv)
 add_test(NAME sstable_lifecycle COMMAND test_sstable_lifecycle)
+
+add_executable(test_memtable_rotation test_memtable_rotation.cpp)
+target_link_libraries(test_memtable_rotation PRIVATE tinykv)
+add_test(NAME memtable_rotation COMMAND test_memtable_rotation)
+

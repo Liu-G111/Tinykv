@@ -94,14 +94,23 @@ namespace core
         void clear();
     };
 
+    // MemTable 轮转单元：一次 switch_memtable 产生一个 rotation
+    // id 单调递增，供刷盘线程按 FIFO 回收
+    struct MemTableRotation
+    {
+        uint64_t id = 0;
+        std::vector<Entry> entries;
+    };
+
     // MemTable管理器
     class MemTableManager
     {
     private:
         std::unique_ptr<SkipListMemTable> memtable_;          // 当前活跃的MemTable
-        std::vector<std::vector<Entry>> immutable_memtables_; // 不可变MemTable列表
+        std::vector<MemTableRotation> immutable_memtables_;   // 不可变MemTable列表（FIFO）
         mutable std::mutex mutex_;                            // 线程安全锁
         size_t max_size_;                                     // 最大MemTable大小阈值
+        uint64_t next_rotation_id_ = 1;                       // 下一个轮转 id
 
     public:
         MemTableManager(size_t max_size = 64 * 1024 * 1024); // 默认64MB
@@ -122,23 +131,26 @@ namespace core
         // 检查是否需要刷新当前MemTable
         bool should_flush() const;
 
-        // 切换到新的MemTable（创建新的active，返回旧的变为immutable）
-        std::vector<Entry> switch_memtable();
+        // 切换到新的MemTable（创建新的active，返回旧的轮转单元，它同时进入 immutable 列表）
+        MemTableRotation switch_memtable();
 
         // 返回当前活跃MemTable大小
         size_t active_memtable_size() const;
 
-        // 添加不可变MemTable
-        void add_immutable_memtable(const std::vector<Entry> &entries);
-
-        // 移除已刷盘的不可变MemTable
-        void remove_immutable_memtables(size_t index);
+        // 移除已刷盘的不可变MemTable（按 rotation id）
+        void remove_immutable_memtable(uint64_t id);
 
         // 返回不可变MemTable数量
-        size_t immutable_memtable_count() const { return immutable_memtables_.size(); }
+        size_t immutable_memtable_count() const;
 
-        // 返回不可变MemTable列表
-        const std::vector<std::vector<Entry>> &immutable_memtables() const { return immutable_memtables_; }
+        // 是否存在待刷盘的不可变MemTable
+        bool has_immutable() const;
+
+        // 最旧的轮转单元副本（FIFO），无则返回 nullopt
+        std::optional<MemTableRotation> oldest_immutable() const;
+
+        // 所有不可变MemTable条目的副本（快照捕获使用）
+        std::vector<Entry> immutable_entries() const;
 
         // 检查键是否被删除
         bool IsDeleted(const std::string &key) const
@@ -157,7 +169,7 @@ namespace core
 
             for (const auto &immutable : immutable_memtables_)
             {
-                for (const auto &entry : immutable)
+                for (const auto &entry : immutable.entries)
                 {
                     if (entry.key == key)
                     {

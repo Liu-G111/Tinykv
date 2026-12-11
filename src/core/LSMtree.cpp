@@ -77,10 +77,12 @@ namespace core
         // 从WAL中恢复所有日志条目
         recover_from_wal();
 
-        // 刷盘所有MemTable并生成新的SSTable
-        flush_memtable(memtable_manager_->switch_memtable());
-
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        // 刷盘所有MemTable并生成新的SSTable（已停止后台线程，由本线程排空）
+        {
+            std::lock_guard<std::mutex> lock(operation_mutex_);
+            memtable_manager_->switch_memtable();
+        }
+        drain_immutable_memtables();
 
         // 关闭
         close();
@@ -228,11 +230,14 @@ namespace core
             }
 
             // 刷盘所有MemTable
-            while (memtable_manager_->should_flush())
             {
-                auto entries = memtable_manager_->switch_memtable();
-                flush_memtable(entries);
+                std::lock_guard<std::mutex> lock(operation_mutex_);
+                if (memtable_manager_->should_flush())
+                {
+                    memtable_manager_->switch_memtable();
+                }
             }
+            drain_immutable_memtables();
 
             // 刷新WAL
             if (config_.enable_wal)
@@ -421,30 +426,26 @@ namespace core
         {
             std::unique_lock<std::mutex> lock(operation_mutex_);
 
-            // 等待需要刷盘的条件
+            // 等待需要刷盘的条件：有 immutable 待排空，或 active 已达到阈值
             flush_cv_.wait_for(lock, std::chrono::seconds(5), [this]()
-                               { return stop_background_thread_ || memtable_manager_->should_flush(); });
+                               { return stop_background_thread_ ||
+                                        memtable_manager_->has_immutable() ||
+                                        memtable_manager_->should_flush(); });
 
             if (stop_background_thread_)
             {
                 break;
             }
 
-            // std::cerr << "LSMtree::flush_background_task: Flushing MemTable..." << std::endl;
+            if (memtable_manager_->should_flush())
+            {
+                memtable_manager_->switch_memtable();
+            }
 
-            // 切换MemTable，获取不可变MemTable的条目
-            auto entries = memtable_manager_->switch_memtable();
-
-            // std::cerr << "LSMtree::flush_background_task: Got " << entries.size() << " entries to flush" << std::endl;
-
-            // 释放锁，允许其他操作继续
+            // 释放锁后再做磁盘 IO：建表在锁外，安装只占极短的临界区
             lock.unlock();
 
-            // 刷盘到SSTable
-            flush_memtable(entries);
-
-            // 清空WAL
-            wal_->clear();
+            drain_immutable_memtables();
 
             // 通知压缩线程
             compaction_cv_.notify_one();
@@ -506,34 +507,71 @@ namespace core
         }
     }
 
-    bool LSMtree::flush_memtable(const std::vector<Entry> &entries)
+    bool LSMtree::flush_memtable(const MemTableRotation &rotation, uint64_t *out_max_ts)
     {
-        if (entries.empty())
+        // 第一段：无锁创建 SSTable（磁盘 IO 不持 operation_mutex_）
+        uint64_t max_ts = 0;
+        for (const auto &entry : rotation.entries)
         {
-            // std::cerr << "LSMtree::flush_memtable: No entries to flush" << std::endl;
-            return true;
+            if (entry.timestamp > max_ts)
+            {
+                max_ts = entry.timestamp;
+            }
         }
 
-        // 生成SSTable文件名
-        uint64_t timestamp = std::chrono::system_clock::now().time_since_epoch().count();
-        std::string file_path = generate_sstable_filename(0, timestamp);
-        // std::cerr << "LSMtree::flush_memtable: Creating SSTable at " << file_path << std::endl;
-
-        // 创建SSTable
-        auto sstable = SSTable::Create_from_MemTable(file_path, entries, 0);
-        if (!sstable)
+        std::shared_ptr<SSTable> sstable;
+        if (!rotation.entries.empty())
         {
-            // std::cerr << "LSMtree::flush_memtable: Failed to create SSTable" << std::endl;
-            return false;
+            std::string file_path = generate_sstable_filename(0, next_file_timestamp());
+            sstable = SSTable::Create_from_MemTable(file_path, rotation.entries, 0);
+            if (!sstable)
+            {
+                std::cerr << "LSMtree::flush_memtable: Failed to create SSTable" << std::endl;
+                return false;
+            }
         }
 
-        // 添加到Level 0
-        std::lock_guard<std::mutex> lock(operation_mutex_);
-        sstable_levels_[0]->add_sstable(sstable);
-        // std::cerr << "LSMtree::flush_memtable: Added SSTable to Level 0, current count: "
-        //          << sstable_levels_[0]->sstable_count() << std::endl;
+        // 第二段：短临界区内安装 SSTable 并回收该 rotation
+        {
+            std::lock_guard<std::mutex> lock(operation_mutex_);
+            if (sstable)
+            {
+                sstable_levels_[0]->add_sstable(sstable);
+            }
+            memtable_manager_->remove_immutable_memtable(rotation.id);
+        }
 
+        // Task 5 会把它替换为 TryTruncateWAL()
+        wal_->clear();
+
+        if (out_max_ts)
+        {
+            *out_max_ts = max_ts;
+        }
         return true;
+    }
+
+    void LSMtree::drain_immutable_memtables()
+    {
+        while (!stop_background_thread_)
+        {
+            std::optional<MemTableRotation> rotation;
+            {
+                std::lock_guard<std::mutex> lock(operation_mutex_);
+                rotation = memtable_manager_->oldest_immutable();
+            }
+            if (!rotation.has_value())
+            {
+                break;
+            }
+
+            if (!flush_memtable(*rotation))
+            {
+                std::cerr << "LSMtree::drain_immutable_memtables: failed on rotation id="
+                          << rotation->id << std::endl;
+                break;
+            }
+        }
     }
 
     bool LSMtree::compact_level(int level)
@@ -626,8 +664,7 @@ namespace core
                 if (current_size + entry_size > config_.sstable_size_limit && !current_entries.empty())
                 {
                     // 生成SSTable
-                    uint64_t timestamp = std::chrono::system_clock::now().time_since_epoch().count();
-                    std::string file_path = generate_sstable_filename(target_level, timestamp);
+                    std::string file_path = generate_sstable_filename(target_level, next_file_timestamp());
                     auto sstable = SSTable::Create_from_MemTable(file_path, current_entries, target_level);
                     if (sstable)
                     {
@@ -646,8 +683,7 @@ namespace core
             // 处理最后一批条目
             if (!current_entries.empty())
             {
-                uint64_t timestamp = std::chrono::system_clock::now().time_since_epoch().count();
-                std::string file_path = generate_sstable_filename(target_level, timestamp);
+                std::string file_path = generate_sstable_filename(target_level, next_file_timestamp());
                 auto sstable = SSTable::Create_from_MemTable(file_path, current_entries, target_level);
                 if (sstable)
                 {
@@ -664,6 +700,21 @@ namespace core
         std::ostringstream oss;
         oss << config_.data_dir << "/level" << level << "/" << timestamp << ".sst";
         return oss.str();
+    }
+
+    uint64_t LSMtree::next_file_timestamp()
+    {
+        auto now = static_cast<uint64_t>(
+            std::chrono::system_clock::now().time_since_epoch().count());
+        uint64_t prev = last_file_ts_.load();
+        while (true)
+        {
+            uint64_t next = now > prev ? now : prev + 1;
+            if (last_file_ts_.compare_exchange_weak(prev, next))
+            {
+                return next;
+            }
+        }
     }
 
     void LSMtree::trigger_flush()
@@ -696,7 +747,7 @@ namespace core
 
     bool LSMtree::CreateSnapshot(const std::string &snapshot_path)
     {
-        std::lock_guard<std::mutex> lock(operation_mutex_);
+        std::unique_lock<std::mutex> lock(operation_mutex_);
 
         if (state_ != LSMstate::RUNNING)
         {
@@ -706,13 +757,15 @@ namespace core
 
         try
         {
-            // 1. 生成MemTable快照
-            auto memtable_entries = memtable_manager_->switch_memtable();
-            if (!memtable_entries.empty())
+            // 1. 轮转 MemTable 并刷盘（释放锁做磁盘 IO，避免自死锁）
+            auto rotation = memtable_manager_->switch_memtable();
+            lock.unlock();
+            if (!rotation.entries.empty() && !flush_memtable(rotation))
             {
-                // 刷盘MemTable到SSTable
-                flush_memtable(memtable_entries);
+                std::cerr << "[Snapshot] Failed to flush memtable before snapshot" << std::endl;
+                return false;
             }
+            lock.lock();
 
             // 创建快照目录
             std::filesystem::create_directories(snapshot_path);
