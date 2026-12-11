@@ -33,6 +33,11 @@ if(WIN32)
 endif()
 add_test(NAME sendall COMMAND test_sendall)
 
+add_executable(test_protocol test_protocol.cpp)
+target_link_libraries(test_protocol PRIVATE tinykv)
+add_test(NAME protocol COMMAND test_protocol)
+
+
 
 
 

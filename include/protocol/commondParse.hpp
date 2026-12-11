@@ -137,4 +137,9 @@ private:
      * @param response 响应对象
      */
     void cmd_heartbeat(const protocol::Request &request, protocol::Response &response);
+
+    /**
+     * SNAPSHOT_ACK 命令处理（从库确认快照已落盘）
+     */
+    void cmd_snapshot_ack(const protocol::Request &request, protocol::Response &response);
 };

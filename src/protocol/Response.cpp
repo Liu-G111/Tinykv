@@ -11,6 +11,7 @@ namespace protocol
         value_ = std::nullopt;
         scan_results_.clear();
         has_more_ = false;
+        silent_ = false;
     }
     
     // 从RESP格式字符串解析响应（用于测试或特殊情况）
@@ -153,6 +154,11 @@ namespace protocol
     // 转换为RESP格式字符串
     std::string Response::ToRESP() const
     {
+        // 静默响应：不发任何字节（复制命令已经在 handler 里同步发过裸 +OK）
+        if (silent_) {
+            return "";
+        }
+
         std::stringstream ss;
         
         switch (status_) {

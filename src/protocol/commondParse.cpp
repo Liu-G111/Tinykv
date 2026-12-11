@@ -70,6 +70,10 @@ void CommandProcessor::RegisterCommands()
     command_table_["HEARTBEAT"] = [this](const protocol::Request &request, protocol::Response &response) {
         this->cmd_heartbeat(request, response);
     };
+
+    command_table_["SNAPSHOT_ACK"] = [this](const protocol::Request &request, protocol::Response &response) {
+        this->cmd_snapshot_ack(request, response);
+    };
 }
 
 bool CommandProcessor::ProcessRequest(std::string &request_bytes, std::string &response_bytes)
@@ -311,8 +315,8 @@ void CommandProcessor::cmd_replica(const protocol::Request &request, protocol::R
     
     if (success)
     {
-        response.SetStatus(protocol::ResponseStatus::OK);
-        response.SetMessage("OK");
+        // HandleReplicationCommand 已经同步发过裸 +OK，这里不要再发第二次
+        response.SetSilent(true);
     }
     else
     {
@@ -337,8 +341,7 @@ void CommandProcessor::cmd_snapshot(const protocol::Request &request, protocol::
     
     if (success)
     {
-        response.SetStatus(protocol::ResponseStatus::OK);
-        response.SetMessage("OK");
+        response.SetSilent(true);
     }
     else
     {
@@ -363,8 +366,7 @@ void CommandProcessor::cmd_wal_sync(const protocol::Request &request, protocol::
     
     if (success)
     {
-        response.SetStatus(protocol::ResponseStatus::OK);
-        response.SetMessage("OK");
+        response.SetSilent(true);
     }
     else
     {
@@ -386,14 +388,20 @@ void CommandProcessor::cmd_heartbeat(const protocol::Request &request, protocol:
     std::string response_str;
     bool success = replication_manager_->HandleReplicationCommand("HEARTBEAT", "", response_str, fd_, addr_, port_);
     
-    if (success)
-    {
-        response.SetStatus(protocol::ResponseStatus::OK);
-        response.SetMessage("OK");
-    }
-    else
+    // 心跳不需要任何应答字节
+    response.SetSilent(true);
+}
+
+void CommandProcessor::cmd_snapshot_ack(const protocol::Request &request, protocol::Response &response)
+{
+    if (!replication_manager_)
     {
         response.SetStatus(protocol::ResponseStatus::ERROR);
-        response.SetMessage("Failed to handle heartbeat request");
+        response.SetMessage("Replication manager not initialized");
+        return;
     }
+
+    // 从库落盘完成：主库把 WAIT_ACK 置为 RUNNING，之后才开始发增量 WAL
+    replication_manager_->HandleSnapshotAck(fd_);
+    response.SetSilent(true);
 }

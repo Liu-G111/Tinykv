@@ -26,6 +26,7 @@ namespace protocol
         std::optional<std::string> value_;
         std::vector<std::pair<std::string, std::string>> scan_results_;
         bool has_more_ = false;
+        bool silent_ = false; // 静默响应：调用方已经自己发过字节，不再生成响应
 
     public:
         Response() : status_(ResponseStatus::OK) {}
@@ -62,6 +63,10 @@ namespace protocol
         
         // 判断是否有更多结果
         bool HasMore() const { return has_more_; }
+
+        // 静默：复制类命令自己同步发送了应答，Reactor 不要再发第二次
+        void SetSilent(bool silent) { silent_ = silent; }
+        bool silent() const { return silent_; }
         
         // 重置响应
         void Reset();
