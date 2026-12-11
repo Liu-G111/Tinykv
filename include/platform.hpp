@@ -90,6 +90,9 @@
     #include <poll.h>
     #include <signal.h>
 
+    // 让平台无关代码里的 static_cast<SOCKET>(fd) 在 POSIX 上也能编过
+    typedef int SOCKET;
+
     #define TK_CLOSE_SOCKET close
     #define TK_INVALID_SOCKET (-1)
     #define TK_SOCKET_ERROR (-1)

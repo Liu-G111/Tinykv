@@ -896,6 +896,10 @@ namespace core
         capture.memtable_entries.insert(capture.memtable_entries.end(),
                                         rotation.entries.begin(), rotation.entries.end());
 
+        // 这次轮转产生的 immutable 也要由刷盘线程回收；快照捕获不算写操作，
+        // 不会走 Put 的通知路径，必须在这里唤醒刷盘线程
+        flush_cv_.notify_one();
+
         // 复制 SSTable 的 shared_ptr：文件在最后一个引用释放前不会消失
         capture.tables.reserve(16);
         for (int level = 0; level < config_.max_levels; ++level)

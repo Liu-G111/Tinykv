@@ -53,3 +53,15 @@ add_test(NAME readonly COMMAND test_readonly)
 
 
 
+
+add_executable(e2e_replication e2e_replication.cpp)
+target_link_libraries(e2e_replication PRIVATE tinykv)
+if(WIN32)
+    target_link_libraries(e2e_replication PRIVATE ws2_32)
+endif()
+add_test(NAME e2e_replication COMMAND e2e_replication)
+set_tests_properties(e2e_replication PROPERTIES TIMEOUT 120)
+
+add_executable(test_snapshot_nonblocking test_snapshot_nonblocking.cpp)
+target_link_libraries(test_snapshot_nonblocking PRIVATE tinykv)
+add_test(NAME snapshot_nonblocking COMMAND test_snapshot_nonblocking)

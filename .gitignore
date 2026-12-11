@@ -10,3 +10,4 @@ sout.txt
 stress_test.ps1
 do_build.sh
 .workbuddy/
+/test_tmp/
