@@ -1,18 +1,66 @@
 #include "core/ReplicationManager.hpp"
 #include <iostream>
 #include <sstream>
-#include "platform.hpp"
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <cstring>
+#include "platform.hpp"
 
 namespace core
 {
+    // ---- 网络辅助 ----
+
+    bool send_all_fd(int fd, const std::string &data)
+    {
+        const char *p = data.data();
+        size_t remaining = data.size();
+
+        while (remaining > 0)
+        {
+            ssize_t n = send(TK_SOCK(fd), p, static_cast<int>(remaining), 0);
+            if (n < 0)
+            {
+                const int err = TK_ERR;
+#ifdef _WIN32
+                if (err == TK_WOULDBLOCK)
+#else
+                if (err == EINTR)
+                {
+                    continue;
+                }
+                else if (err == EAGAIN || err == EWOULDBLOCK)
+#endif
+                {
+                    // 部分发送后缓冲区满：等待可写再继续
+                    if (tk_wait_writable(fd, 1000) == 1)
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+                return false;
+            }
+            if (n == 0)
+            {
+                return false;
+            }
+            p += n;
+            remaining -= static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    // ---- 生命周期 ----
+
     ReplicationManager::ReplicationManager(const ReplicationConfig &config, const std::shared_ptr<LSMtree> &storage)
         : config_(config), storage_(storage),
-          running_(false), master_fd_(-1), connected_to_master_(false), replication_offset_(0)
+          running_(false), connected_to_master_(false)
     {
-        // 从LSM树中获取WAL实例
+        master_address_ = config_.master_address;
+        master_port_ = config_.master_port;
+
         wal_ = storage_->GetWAL();
         if (!wal_)
         {
@@ -27,17 +75,21 @@ namespace core
 
     bool ReplicationManager::Start()
     {
+        if (running_.load())
+        {
+            return true;
+        }
         running_ = true;
 
         if (IsMaster())
         {
-            // 启动主节点复制线程
+            // 快照 worker 必须先起来，才能接收 SNAPSHOT 请求
+            snapshot_thread_ = std::thread(&ReplicationManager::SnapshotWorkerLoop, this);
             replication_thread_ = std::thread(&ReplicationManager::MasterLoop, this);
             std::cerr << "[Replication] Master replication started" << std::endl;
         }
         else if (IsSlave())
         {
-            // 启动从节点复制线程
             slave_thread_ = std::thread(&ReplicationManager::SlaveLoop, this);
             std::cerr << "[Replication] Slave replication started" << std::endl;
         }
@@ -47,73 +99,97 @@ namespace core
 
     void ReplicationManager::Stop()
     {
-        running_ = false;
+        if (!running_.exchange(false))
+        {
+            return;
+        }
 
+        // 先停快照 worker（它会按 running_ 退出排队）
+        {
+            std::lock_guard<std::mutex> lock(snapshot_mutex_);
+            snapshot_queue_.clear();
+        }
+        snapshot_cv_.notify_all();
+        if (snapshot_thread_.joinable())
+        {
+            snapshot_thread_.join();
+        }
         if (replication_thread_.joinable())
         {
             replication_thread_.join();
         }
 
+        // 从库：shutdown 让阻塞的 recv 立刻返回，再 join
+        if (master_fd_ != -1)
+        {
+            tk_shutdown(master_fd_);
+        }
         if (slave_thread_.joinable())
         {
             slave_thread_.join();
         }
 
-        // 关闭所有从节点连接
-        std::lock_guard<std::mutex> lock(slaves_mutex_);
-        for (auto &slave : slaves_)
+        // 关闭所有从库连接（先搬移列表，释放全局锁再做 IO）
+        std::vector<SlavePtr> slaves;
         {
-            if (slave.fd != -1)
-            {
-                CloseConnection(slave.fd);
-            }
+            std::lock_guard<std::mutex> lock(slaves_mutex_);
+            slaves.swap(slaves_);
         }
-        slaves_.clear();
+        for (auto &slave : slaves)
+        {
+            CloseSlave(slave);
+        }
 
-        // 关闭主节点连接
         if (master_fd_ != -1)
         {
-            CloseConnection(master_fd_);
+            tk_close_fd(master_fd_);
             master_fd_ = -1;
         }
+        connected_to_master_ = false;
 
         std::cerr << "[Replication] Replication stopped" << std::endl;
     }
+
+    // ---- 主节点 ----
 
     void ReplicationManager::MasterLoop()
     {
         while (running_)
         {
-            // 处理从节点连接
-            // 这里需要集成到网络事件循环中，暂时留空
-
-            // 复制WAL条目
             ReplicateWALEntries();
-
-            // 发送心跳
             SendHeartbeat();
 
-            // 检查从节点状态
-            std::lock_guard<std::mutex> lock(slaves_mutex_);
-            auto now = std::chrono::steady_clock::now();
-            for (auto &slave : slaves_)
+            // 超时清理：WAIT_ACK 有独立截止时间；RUNNING 按最后活跃时间判断
+            std::vector<SlavePtr> expired;
             {
-                if (slave.state != SlaveState::DISCONNECTED)
+                std::lock_guard<std::mutex> lock(slaves_mutex_);
+                const auto now = std::chrono::steady_clock::now();
+                for (const auto &slave : slaves_)
                 {
-                    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - slave.last_heartbeat).count();
-                    // 只有当从节点不是正在同步快照或正在连接时，才检查超时
-                    if (elapsed > config_.replica_timeout && slave.state != SlaveState::SYNCING && slave.state != SlaveState::CONNECTING)
+                    if (slave->state == SlaveState::WAIT_ACK && now > slave->snapshot_deadline)
                     {
-                        std::cerr << "[Replication] Slave " << slave.address << ":" << slave.port << " timeout, disconnecting" << std::endl;
-                        CloseConnection(slave.fd);
-                        slave.state = SlaveState::DISCONNECTED;
-                        slave.fd = -1;
+                        expired.push_back(slave);
+                    }
+                    else if (slave->state == SlaveState::RUNNING)
+                    {
+                        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           now - slave->last_heartbeat)
+                                           .count();
+                        if (elapsed > config_.replica_timeout)
+                        {
+                            expired.push_back(slave);
+                        }
                     }
                 }
             }
+            for (const auto &slave : expired)
+            {
+                std::cerr << "[Replication] Slave " << slave->address << ":" << slave->port
+                          << " timed out, disconnecting" << std::endl;
+                CloseSlaveConnection(slave->fd);
+            }
 
-            // 休眠一段时间
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     }
 
@@ -121,202 +197,432 @@ namespace core
     {
         std::cerr << "[Replication] New slave connection from " << addr << ":" << port << std::endl;
 
-        // 创建从节点信息
-        SlaveInfo slave(addr, port, fd);
-        slave.state = SlaveState::CONNECTING;
-        slave.last_heartbeat = std::chrono::steady_clock::now();
+        auto slave = std::make_shared<SlaveInfo>(addr, port, fd);
+        slave->state = SlaveState::CONNECTING;
+        slave->last_heartbeat = std::chrono::steady_clock::now();
 
-        // 添加到从节点列表
         std::lock_guard<std::mutex> lock(slaves_mutex_);
+        // 同一 fd 重复注册时替换旧记录
+        for (auto &existing : slaves_)
+        {
+            if (existing->fd == fd)
+            {
+                existing = slave;
+                return;
+            }
+        }
         slaves_.push_back(slave);
-
-        // 等待从节点请求快照
-        std::cerr << "[Replication] Slave connection established, waiting for snapshot request" << std::endl;
     }
 
-    void ReplicationManager::SendSnapshot(int fd, const std::string &addr, uint16_t port)
+    bool ReplicationManager::SendAll(int fd, const std::string &data)
     {
-        std::cerr << "[Replication] Sending snapshot to " << addr << ":" << port << std::endl;
+        return send_all_fd(fd, data);
+    }
 
-        // 更新从节点状态为同步中
+    bool ReplicationManager::SendAllToSlave(const SlavePtr &slave, const std::string &data)
+    {
+        // io_mutex 覆盖整个发送过程：保证一帧（甚至多帧）不会被心跳/WAL 插入打断
+        std::lock_guard<std::mutex> io(slave->io_mutex);
+        if (slave->closed || slave->fd < 0)
         {
-            std::lock_guard<std::mutex> lock(slaves_mutex_);
-            for (auto &slave : slaves_)
-            {
-                if (slave.fd == fd)
-                {
-                    slave.state = SlaveState::SYNCING;
-                    break;
-                }
-            }
+            return false;
+        }
+        return send_all_fd(slave->fd, data);
+    }
+
+    bool ReplicationManager::SendFileToSlave(const SlavePtr &slave, const std::string &relative_path,
+                                             const std::string &file_path)
+    {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(file_path, ec);
+        if (ec)
+        {
+            std::cerr << "[Replication] Failed to stat " << file_path << ": " << ec.message() << std::endl;
+            return false;
         }
 
-        try
+        std::ifstream file(file_path, std::ios::binary);
+        if (!file.is_open())
         {
-            // 1. 生成快照
-            std::string snapshot_path = "./snapshot_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
-            if (!storage_->CreateSnapshot(snapshot_path))
+            std::cerr << "[Replication] Failed to open " << file_path << std::endl;
+            return false;
+        }
+
+        // 整个文件在同一个 io_mutex 临界区内完成：头、长度、内容不会被打断
+        std::lock_guard<std::mutex> io(slave->io_mutex);
+        if (slave->closed || slave->fd < 0)
+        {
+            return false;
+        }
+
+        std::string header = "FILE:" + relative_path + "\r\n" + std::to_string(size) + "\r\n";
+        if (!send_all_fd(slave->fd, header))
+        {
+            return false;
+        }
+
+        std::vector<char> buffer(64 * 1024);
+        while (file.read(buffer.data(), static_cast<std::streamsize>(buffer.size())) ||
+               file.gcount() > 0)
+        {
+            std::string chunk(buffer.data(), static_cast<size_t>(file.gcount()));
+            if (!send_all_fd(slave->fd, chunk))
             {
-                std::cerr << "[Replication] Failed to create snapshot" << std::endl;
-                CloseConnection(fd);
-                return;
+                return false;
             }
+        }
+        return true;
+    }
 
-            // 2. 发送快照元数据
-            // 构建快照元数据
-            std::string metadata = "SNAPSHOT_START\r\n";
-
-            // 发送元数据
-            if (!SendData(fd, metadata))
+    void ReplicationManager::SnapshotWorkerLoop()
+    {
+        while (running_)
+        {
+            SlavePtr slave;
             {
-                std::cerr << "[Replication] Failed to send snapshot metadata" << std::endl;
-                std::filesystem::remove_all(snapshot_path);
-                CloseConnection(fd);
-                return;
-            }
-
-            // 3. 传输快照文件
-            // 遍历快照目录中的所有文件
-            for (const auto &entry : std::filesystem::recursive_directory_iterator(snapshot_path))
-            {
-                if (entry.is_regular_file())
+                std::unique_lock<std::mutex> lock(snapshot_mutex_);
+                snapshot_cv_.wait_for(lock, std::chrono::milliseconds(200), [this]()
+                                      { return !running_ || !snapshot_queue_.empty(); });
+                if (!running_)
                 {
-                    // 发送文件路径
-                    std::string file_path = entry.path().string();
-                    std::string relative_path = file_path.substr(snapshot_path.size() + 1);
-                    std::string file_header = "FILE:" + relative_path + "\r\n";
-                    if (!SendData(fd, file_header))
-                    {
-                        std::cerr << "[Replication] Failed to send file header for " << relative_path << std::endl;
-                        std::filesystem::remove_all(snapshot_path);
-                        CloseConnection(fd);
-                        return;
-                    }
+                    break;
+                }
+                if (snapshot_queue_.empty())
+                {
+                    continue;
+                }
+                slave = snapshot_queue_.front();
+                snapshot_queue_.pop_front();
+            }
 
-                    // 发送文件大小
-                    std::uintmax_t file_size = std::filesystem::file_size(entry.path());
-                    std::string size_str = std::to_string(file_size) + "\r\n";
-                    if (!SendData(fd, size_str))
-                    {
-                        std::cerr << "[Replication] Failed to send file size for " << relative_path << std::endl;
-                        std::filesystem::remove_all(snapshot_path);
-                        CloseConnection(fd);
-                        return;
-                    }
+            if (slave->closed)
+            {
+                continue;
+            }
 
-                    // 发送文件内容
-                    std::ifstream file(entry.path(), std::ios::binary);
-                    if (!file.is_open())
-                    {
-                        std::cerr << "[Replication] Failed to open file " << relative_path << std::endl;
-                        std::filesystem::remove_all(snapshot_path);
-                        CloseConnection(fd);
-                        return;
-                    }
+            std::cerr << "[Replication] Sending snapshot to " << slave->address << ":" << slave->port << std::endl;
 
-                    char buffer[4096];
-                    while (file.read(buffer, sizeof(buffer)) || file.gcount() > 0)
+            // 1. 短暂的内存临界区捕获（含 WAL pin）
+            auto capture = storage_->BeginSnapshot();
+            if (!capture.has_value())
+            {
+                std::cerr << "[Replication] BeginSnapshot failed" << std::endl;
+                CloseSlaveConnection(slave->fd);
+                continue;
+            }
+
+            // 2. pin 转交给 slave：必须把自己的置 0，否则 capture 析构会提前解除
+            slave->wal_pin = capture->wal_pin;
+            capture->wal_pin = 0;
+            {
+                std::lock_guard<std::mutex> lock(slaves_mutex_);
+                slave->next_sequence = capture->sequence;
+            }
+            storage_->UpdateWALPin(slave->wal_pin, capture->sequence);
+
+            bool ok = SendAllToSlave(slave, "SNAPSHOT_START\r\n");
+
+            // 3. 逐张发送活文件（shared_ptr 保证文件存在）
+            for (const auto &captured : capture->tables)
+            {
+                if (!ok)
+                {
+                    break;
+                }
+                const std::string filename = std::filesystem::path(captured.table->file_path()).filename().string();
+                const std::string relative = "level" + std::to_string(captured.level) + "/" + filename;
+                ok = SendFileToSlave(slave, relative, captured.table->file_path());
+            }
+
+            // 4. MemTable dump（如有）：写到 data_dir/snapshots 下的临时目录再发送
+            std::string dump_dir;
+            if (ok && !capture->memtable_entries.empty())
+            {
+                dump_dir = storage_->config().data_dir + "/snapshots/dump_" +
+                           std::to_string(capture->sequence);
+                std::error_code ec;
+                std::filesystem::create_directories(dump_dir + "/level0", ec);
+                ok = storage_->WriteMemTableDump(dump_dir, capture->memtable_entries);
+                if (ok)
+                {
+                    for (const auto &entry : std::filesystem::directory_iterator(dump_dir + "/level0", ec))
                     {
-                        std::streamsize bytes_read = file.gcount();
-                        if (!SendData(fd, std::string(buffer, bytes_read)))
+                        if (entry.path().extension() == ".sst")
                         {
-                            std::cerr << "[Replication] Failed to send file content for " << relative_path << std::endl;
-                            std::filesystem::remove_all(snapshot_path);
-                            file.close();
-                            CloseConnection(fd);
-                            return;
+                            ok = SendFileToSlave(slave, "level0/" + entry.path().filename().string(),
+                                                 entry.path().string());
+                            if (!ok)
+                            {
+                                break;
+                            }
                         }
                     }
-                    file.close();
                 }
             }
 
-            // 4. 发送快照结束标记
-            std::string end_marker = "SNAPSHOT_END\r\n";
-            if (!SendData(fd, end_marker))
+            // 5. metadata 直接按捕获结果生成（不依赖磁盘状态）
+            if (ok)
             {
-                std::cerr << "[Replication] Failed to send snapshot end marker" << std::endl;
-                std::filesystem::remove_all(snapshot_path);
-                CloseConnection(fd);
-                return;
-            }
-
-            // 5. 发送快照完成后，更新从节点的复制位点和状态
-            std::lock_guard<std::mutex> lock(slaves_mutex_);
-            for (auto &slave : slaves_)
-            {
-                if (slave.fd == fd)
+                std::ostringstream meta;
+                meta << "format_version: 2\n";
+                meta << "sequence_number: " << capture->sequence << "\n";
+                meta << "level_count: " << storage_->config().max_levels << "\n";
+                std::vector<size_t> counts(static_cast<size_t>(storage_->config().max_levels), 0);
+                for (const auto &captured : capture->tables)
                 {
-                    // 初始化复制位点为0，后续会根据时间戳进行复制
-                    slave.replication_offset = 0;
-                    slave.state = SlaveState::RUNNING;
-                    break;
+                    if (captured.level >= 0 && captured.level < storage_->config().max_levels)
+                    {
+                        counts[static_cast<size_t>(captured.level)]++;
+                    }
+                }
+                for (int i = 0; i < storage_->config().max_levels; ++i)
+                {
+                    meta << "level" << i << "_tables: " << counts[static_cast<size_t>(i)] << "\n";
+                }
+                const std::string content = meta.str();
+                std::lock_guard<std::mutex> io(slave->io_mutex);
+                if (!slave->closed && slave->fd >= 0)
+                {
+                    ok = send_all_fd(slave->fd, "FILE:snapshot.metadata\r\n" +
+                                                    std::to_string(content.size()) + "\r\n" + content);
+                }
+                else
+                {
+                    ok = false;
                 }
             }
 
-            // 6. 清理快照目录
-            std::filesystem::remove_all(snapshot_path);
+            if (ok)
+            {
+                ok = SendAllToSlave(slave, "SNAPSHOT_END\r\n");
+            }
 
-            std::cerr << "[Replication] Snapshot sent to " << addr << ":" << port << std::endl;
-        }
-        catch (const std::exception &e)
-        {
-            std::cerr << "[Replication] Failed to send snapshot: " << e.what() << std::endl;
-            CloseConnection(fd);
+            if (!dump_dir.empty())
+            {
+                std::error_code ec;
+                std::filesystem::remove_all(dump_dir, ec);
+            }
+
+            // 6. 释放捕获的表引用；pin 已转交，不再由 capture 释放
+            capture.reset();
+
+            if (!ok)
+            {
+                std::cerr << "[Replication] Failed to send snapshot to " << slave->address << std::endl;
+                CloseSlaveConnection(slave->fd);
+                continue;
+            }
+
+            // 7. 等待从库确认落盘
+            {
+                std::lock_guard<std::mutex> lock(slaves_mutex_);
+                slave->state = SlaveState::WAIT_ACK;
+                slave->snapshot_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            }
+            std::cerr << "[Replication] Snapshot sent to " << slave->address << ", waiting for ACK" << std::endl;
         }
     }
 
     void ReplicationManager::ReplicateWALEntries()
     {
-        std::lock_guard<std::mutex> lock(slaves_mutex_);
-
-        for (auto &slave : slaves_)
+        std::vector<SlavePtr> targets;
         {
-            if (slave.state == SlaveState::RUNNING && slave.fd != -1)
+            std::lock_guard<std::mutex> lock(slaves_mutex_);
+            for (const auto &slave : slaves_)
             {
-                // 获取从上次复制位点开始的WAL条目
-                std::vector<WALEntry> entries = wal_->GetEntriesFromTimestamp(slave.replication_offset);
-
-                for (const auto &entry : entries)
+                if (slave->state == SlaveState::RUNNING && slave->fd != -1)
                 {
-                    // 构建WAL同步命令
-                    std::string wal_sync_cmd = "WAL_SYNC\r\n";
-                    std::string entry_data = entry.serialize();
-                    std::string data_size = std::to_string(entry_data.size()) + "\r\n";
-
-                    // 发送命令和数据
-                    if (!SendData(slave.fd, wal_sync_cmd) ||
-                        !SendData(slave.fd, data_size) ||
-                        !SendData(slave.fd, entry_data))
-                    {
-                        std::cerr << "[Replication] Failed to send WAL entry to slave " << slave.address << ":" << slave.port << std::endl;
-                        CloseConnection(slave.fd);
-                        slave.state = SlaveState::DISCONNECTED;
-                        slave.fd = -1;
-                        break;
-                    }
-
-                    // 更新复制位点为条目的时间戳，与从节点保持一致
-                    slave.replication_offset = entry.timestamp;
+                    targets.push_back(slave);
                 }
+            }
+        }
+
+        // 全局锁已释放，逐个从库做 IO
+        for (const auto &slave : targets)
+        {
+            const uint64_t from = slave->next_sequence;
+            auto entries = wal_->GetEntriesFromSequence(from);
+            if (entries.empty())
+            {
+                continue;
+            }
+
+            bool failed = false;
+            for (const auto &entry : entries)
+            {
+                const std::string payload = entry.serialize();
+                const std::string frame = "WAL_SYNC\r\n" + std::to_string(payload.size()) + "\r\n" + payload;
+                if (!SendAllToSlave(slave, frame))
+                {
+                    std::cerr << "[Replication] Failed to send WAL entry to " << slave->address << ":"
+                              << slave->port << std::endl;
+                    failed = true;
+                    break;
+                }
+                slave->next_sequence = entry.timestamp + 1;
+                if (slave->wal_pin != 0)
+                {
+                    storage_->UpdateWALPin(slave->wal_pin, slave->next_sequence);
+                }
+            }
+
+            if (failed)
+            {
+                CloseSlaveConnection(slave->fd);
             }
         }
     }
 
     void ReplicationManager::SendHeartbeat()
     {
-        std::lock_guard<std::mutex> lock(slaves_mutex_);
-        for (auto &slave : slaves_)
+        std::vector<SlavePtr> targets;
         {
-            if ((slave.state == SlaveState::RUNNING || slave.state == SlaveState::SYNCING) && slave.fd != -1)
+            std::lock_guard<std::mutex> lock(slaves_mutex_);
+            for (const auto &slave : slaves_)
             {
-                // 发送心跳命令
-                std::string heartbeat_cmd = "HEARTBEAT\r\n";
-                SendData(slave.fd, heartbeat_cmd);
-                slave.last_heartbeat = std::chrono::steady_clock::now();
+                // 只在 RUNNING 发心跳：SYNCING/WAIT_ACK 期间心跳会污染快照流
+                if (slave->state == SlaveState::RUNNING && slave->fd != -1)
+                {
+                    targets.push_back(slave);
+                }
+            }
+        }
+
+        for (const auto &slave : targets)
+        {
+            if (!SendAllToSlave(slave, "HEARTBEAT\r\n"))
+            {
+                CloseSlaveConnection(slave->fd);
             }
         }
     }
+
+    bool ReplicationManager::OwnsFd(int fd) const
+    {
+        std::lock_guard<std::mutex> lock(slaves_mutex_);
+        return std::any_of(slaves_.begin(), slaves_.end(),
+                           [fd](const SlavePtr &slave)
+                           { return slave->fd == fd; });
+    }
+
+    void ReplicationManager::CloseSlaveConnection(int fd)
+    {
+        if (fd < 0)
+        {
+            return;
+        }
+
+        SlavePtr target;
+        {
+            std::lock_guard<std::mutex> lock(slaves_mutex_);
+            auto it = std::find_if(slaves_.begin(), slaves_.end(),
+                                   [fd](const SlavePtr &slave) { return slave->fd == fd; });
+            if (it == slaves_.end())
+            {
+                // 不是复制连接：直接关掉即可
+                tk_close_fd(fd);
+                return;
+            }
+            target = *it;
+            slaves_.erase(it);
+        }
+
+        CloseSlave(target);
+    }
+
+    void ReplicationManager::CloseSlave(const SlavePtr &slave)
+    {
+        {
+            std::lock_guard<std::mutex> io(slave->io_mutex);
+            if (!slave->closed)
+            {
+                slave->closed = true;
+                if (slave->fd >= 0)
+                {
+                    tk_close_fd(slave->fd);
+                }
+                slave->fd = -1;
+            }
+        }
+        if (slave->wal_pin != 0)
+        {
+            storage_->UnpinWAL(slave->wal_pin);
+            slave->wal_pin = 0;
+        }
+        slave->state = SlaveState::DISCONNECTED;
+    }
+
+    // ---- 分帧读取（主 → 从方向） ----
+
+    RecvStatus ReplicationManager::FillBuffer()
+    {
+        if (master_fd_ < 0)
+        {
+            return RecvStatus::Closed;
+        }
+
+        char buffer[8192];
+        ssize_t n = recv(TK_SOCK(master_fd_), buffer, sizeof(buffer), 0);
+        if (n > 0)
+        {
+            recv_buffer_.append(buffer, static_cast<size_t>(n));
+            return RecvStatus::Ok;
+        }
+        if (n == 0)
+        {
+            return RecvStatus::Closed;
+        }
+
+        const int err = TK_ERR;
+        if (err == TK_WOULDBLOCK || err == TK_TIMEOUT)
+        {
+            return RecvStatus::Timeout;
+        }
+        return RecvStatus::Closed;
+    }
+
+    RecvStatus ReplicationManager::ReceiveLine(std::string &line)
+    {
+        while (true)
+        {
+            const size_t pos = recv_buffer_.find("\r\n");
+            if (pos != std::string::npos)
+            {
+                line = recv_buffer_.substr(0, pos);
+                recv_buffer_.erase(0, pos + 2);
+                return RecvStatus::Ok;
+            }
+
+            RecvStatus status = FillBuffer();
+            if (status != RecvStatus::Ok)
+            {
+                // 超时返回时缓冲区保持不变，调用方可以重试
+                return status;
+            }
+        }
+    }
+
+    RecvStatus ReplicationManager::ReceiveBytes(size_t count, std::string &out)
+    {
+        while (recv_buffer_.size() < count)
+        {
+            RecvStatus status = FillBuffer();
+            if (status != RecvStatus::Ok)
+            {
+                return status;
+            }
+        }
+        out.assign(recv_buffer_, 0, count);
+        recv_buffer_.erase(0, count);
+        return RecvStatus::Ok;
+    }
+
+    void ReplicationManager::ResetReceiveState()
+    {
+        recv_buffer_.clear();
+    }
+
+    // ---- 从节点 ----
 
     void ReplicationManager::SlaveLoop()
     {
@@ -324,39 +630,50 @@ namespace core
         {
             if (!connected_to_master_)
             {
-                // 尝试连接主节点
-                if (ConnectToMaster())
+                if (!ConnectToMaster())
                 {
-                    connected_to_master_ = true;
-                    // 请求快照
-                    RequestSnapshot();
-                }
-                else
-                {
-                    // 连接失败，休眠一段时间后重试
                     std::this_thread::sleep_for(std::chrono::milliseconds(config_.replica_timeout));
+                    continue;
+                }
+                connected_to_master_ = true;
+                std::cerr << "[Replication] Connected to master, requesting snapshot" << std::endl;
+                if (!RequestSnapshot())
+                {
+                    std::cerr << "[Replication] Snapshot request failed, will retry" << std::endl;
+                    if (master_fd_ != -1)
+                    {
+                        tk_close_fd(master_fd_);
+                        master_fd_ = -1;
+                    }
+                    connected_to_master_ = false;
+                    ResetReceiveState();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
                     continue;
                 }
             }
 
-            // 接收WAL条目
-            ReceiveWALEntries();
-
-            // 发送心跳
-            if (master_fd_ != -1)
+            RecvStatus status = ReceiveWALEntries();
+            if (status == RecvStatus::Closed)
             {
-                std::string heartbeat_cmd = "HEARTBEAT\r\n";
-                SendData(master_fd_, heartbeat_cmd);
+                std::cerr << "[Replication] Connection to master lost" << std::endl;
+                ResetReceiveState();
+                if (master_fd_ != -1)
+                {
+                    tk_close_fd(master_fd_);
+                    master_fd_ = -1;
+                }
+                connected_to_master_ = false;
+                continue;
             }
 
-            // 休眠一段时间
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            // 超时：保持连接，靠 RESP 心跳维持主库侧的存活判断
+            SendSlaveHeartbeat();
         }
     }
 
     bool ReplicationManager::ConnectToMaster()
     {
-        std::cerr << "[Replication] Connecting to master " << config_.master_address << ":" << config_.master_port << std::endl;
+        std::cerr << "[Replication] Connecting to master " << master_address_ << ":" << master_port_ << std::endl;
 
         master_fd_ = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
         if (master_fd_ == -1)
@@ -365,358 +682,274 @@ namespace core
             return false;
         }
 
-        struct sockaddr_in master_addr;
-        memset(&master_addr, 0, sizeof(master_addr));
+        sockaddr_in master_addr{};
         master_addr.sin_family = AF_INET;
-        master_addr.sin_port = htons(static_cast<u_short>(config_.master_port));
-        if (inet_pton(AF_INET, config_.master_address.c_str(), &master_addr.sin_addr) != 1)
+        master_addr.sin_port = htons(static_cast<uint16_t>(master_port_));
+        if (inet_pton(AF_INET, master_address_.c_str(), &master_addr.sin_addr) != 1)
         {
             std::cerr << "[Replication] Invalid master address" << std::endl;
-            CloseConnection(master_fd_);
+            tk_close_fd(master_fd_);
             master_fd_ = -1;
             return false;
         }
 
-        if (connect(static_cast<SOCKET>(master_fd_), (struct sockaddr *)&master_addr, sizeof(master_addr)) == -1)
+        if (connect(TK_SOCK(master_fd_), reinterpret_cast<sockaddr *>(&master_addr),
+                    sizeof(master_addr)) == -1)
         {
             std::cerr << "[Replication] Failed to connect to master" << std::endl;
-            CloseConnection(master_fd_);
+            tk_close_fd(master_fd_);
             master_fd_ = -1;
             return false;
         }
 
-        std::cerr << "[Replication] Connected to master " << config_.master_address << ":" << config_.master_port << std::endl;
+        // 阻塞 socket + 收超时：让 SlaveLoop 能周期性检查 running_ 并发心跳
+        tk_set_recv_timeout(master_fd_, 500);
+        ResetReceiveState();
 
-        // 发送REPLICA命令（使用RESP格式）
-        std::string replica_cmd = "*1\r\n$7\r\nREPLICA\r\n";
-        if (!SendData(master_fd_, replica_cmd))
+        if (!SendAll(master_fd_, "*1\r\n$7\r\nREPLICA\r\n"))
         {
-            std::cerr << "[Replication] Failed to send replica command" << std::endl;
-            CloseConnection(master_fd_);
+            std::cerr << "[Replication] Failed to send REPLICA command" << std::endl;
+            tk_close_fd(master_fd_);
             master_fd_ = -1;
             return false;
         }
 
-        // 接收主节点的响应
-        std::string response;
-        if (!ReceiveData(master_fd_, response))
+        std::string line;
+        RecvStatus status;
+        do
         {
-            std::cerr << "[Replication] Failed to receive response for replica command" << std::endl;
-            CloseConnection(master_fd_);
-            master_fd_ = -1;
-            return false;
-        }
+            status = ReceiveLine(line);
+        } while (status == RecvStatus::Timeout && running_);
 
-        // 处理主节点的响应
-        if (response != "+OK\r\n")
+        if (status != RecvStatus::Ok || line != "+OK")
         {
-            std::cerr << "[Replication] Invalid response for replica command: " << response << std::endl;
-            CloseConnection(master_fd_);
+            std::cerr << "[Replication] Unexpected REPLICA response: " << line << std::endl;
+            tk_close_fd(master_fd_);
             master_fd_ = -1;
             return false;
         }
 
+        std::cerr << "[Replication] Handshake with master completed" << std::endl;
         return true;
     }
 
-    void ReplicationManager::RequestSnapshot()
+    bool ReplicationManager::RequestSnapshot()
     {
-        std::cerr << "[Replication] Requesting snapshot from master" << std::endl;
-
-        // 发送SNAPSHOT命令（使用RESP格式）
-        std::string snapshot_cmd = "*1\r\n$8\r\nSNAPSHOT\r\n";
-        if (!SendData(master_fd_, snapshot_cmd))
+        if (master_fd_ == -1)
         {
-            std::cerr << "[Replication] Failed to send snapshot command" << std::endl;
-            CloseConnection(master_fd_);
-            master_fd_ = -1;
-            connected_to_master_ = false;
-            return;
+            return false;
         }
 
-        // 接收主节点的响应
-        std::string response;
-        if (!ReceiveData(master_fd_, response))
+        if (!SendAll(master_fd_, "*1\r\n$8\r\nSNAPSHOT\r\n"))
         {
-            std::cerr << "[Replication] Failed to receive response for snapshot command" << std::endl;
-            CloseConnection(master_fd_);
-            master_fd_ = -1;
-            connected_to_master_ = false;
-            return;
+            std::cerr << "[Replication] Failed to send SNAPSHOT command" << std::endl;
+            return false;
         }
 
-        // 处理主节点的响应
-        if (response != "+OK\r\n")
+        std::string line;
+        RecvStatus status;
+        do
         {
-            std::cerr << "[Replication] Invalid response for snapshot command: " << response << std::endl;
-            CloseConnection(master_fd_);
-            master_fd_ = -1;
-            connected_to_master_ = false;
-            return;
+            status = ReceiveLine(line);
+        } while (status == RecvStatus::Timeout && running_);
+
+        if (status != RecvStatus::Ok || line != "+OK")
+        {
+            std::cerr << "[Replication] Unexpected SNAPSHOT response: " << line << std::endl;
+            return false;
         }
 
-        // 接收快照
-        try
+        // 下载到 data_dir/snapshots 下：LoadSnapshot 只清理 level* 与 wal.log，
+        // 不会删掉这里的源目录
+        const std::string download_dir = storage_->config().data_dir + "/snapshots/recv_" +
+                                         std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+        std::error_code ec;
+        std::filesystem::create_directories(download_dir, ec);
+        if (ec)
         {
-            // 1. 创建临时快照目录
-            std::string snapshot_path = "./snapshot_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
-            std::filesystem::create_directories(snapshot_path);
+            std::cerr << "[Replication] Failed to create download dir: " << ec.message() << std::endl;
+            return false;
+        }
 
-            // 2. 接收快照数据
-            std::string buffer;
-            bool in_snapshot = false;
-            std::string current_file;
-            std::uintmax_t current_file_size = 0;
-            std::ofstream current_file_stream;
-            std::cerr << "[Replication] Waiting for snapshot data..." << std::endl;
+        std::cerr << "[Replication] Receiving snapshot into " << download_dir << std::endl;
 
-            while (true)
+        while (running_)
+        {
+            status = ReceiveLine(line);
+            if (status == RecvStatus::Timeout)
             {
-                // 接收数据
-                std::string data;
-                if (!ReceiveData(master_fd_, data))
-                {
-                    std::cerr << "receive " << master_fd_ << " " << data.size() << std::endl;
-                    std::cerr << "[Replication] Failed to receive snapshot data" << std::endl;
-                    std::filesystem::remove_all(snapshot_path);
-                    connected_to_master_ = false;
-                    return;
-                }
-
-                buffer.append(data);
-                std::cerr << "[Replication] Received " << data.size() << " bytes, buffer size now " << buffer.size() << std::endl;
-
-                // 处理缓冲区中的数据
-                size_t pos = 0;
-                while (pos < buffer.size())
-                {
-                    std::cerr << "[Replication] Processing buffer at position " << pos << " of " << buffer.size() << std::endl;
-                    if (!in_snapshot)
-                    {
-                        // 查找快照开始标记
-                        size_t start_pos = buffer.find("SNAPSHOT_START\r\n", pos);
-                        if (start_pos == std::string::npos)
-                        {
-                            std::cerr << "[Replication] Waiting for SNAPSHOT_START\r\n" << std::endl;
-                            break;
-                        }
-                        std::cerr << "[Replication] Found SNAPSHOT_START\r\n at position " << start_pos << std::endl;
-                        pos = start_pos + 15; // 跳过 "SNAPSHOT_START\r\n"
-                        in_snapshot = true;
-                    }
-                    else if (current_file.empty())
-                    {
-                        // 查找文件头
-                        size_t file_pos = buffer.find("FILE:", pos);
-                        if (file_pos == std::string::npos)
-                        {
-                            // 查找快照结束标记
-                            size_t end_pos = buffer.find("SNAPSHOT_END\r\n", pos);
-                            if (end_pos != std::string::npos)
-                            {
-                                // 快照接收完成
-                                pos = end_pos + 13; // 跳过 "SNAPSHOT_END\r\n"
-                                in_snapshot = false;
-
-                                // 加载快照
-                                if (!storage_->LoadSnapshot(snapshot_path))
-                                {
-                                    std::cerr << "[Replication] Failed to load snapshot" << std::endl;
-                                    std::filesystem::remove_all(snapshot_path);
-                                    connected_to_master_ = false;
-                                    return;
-                                }
-
-                                // 验证快照加载成功（添加验证逻辑）
-                                std::string verify_path = storage_->config().data_dir + "/verify_snapshot";
-                                std::filesystem::copy(snapshot_path, verify_path);
-
-                                // 清理快照目录
-                                // std::filesystem::remove_all(snapshot_path);
-
-                                std::cerr << "[Replication] Snapshot received and loaded" << std::endl;
-                                return;
-                            }
-                            std::cerr << "[Replication] Waiting for FILE: header" << std::endl;
-                            break;
-                        }
-
-                        // 查找行尾
-                        size_t end_pos = buffer.find("\r\n", file_pos);
-                        if (end_pos == std::string::npos)
-                        {
-                            std::cerr << "[Replication] Waiting for end of FILE: header" << std::endl;
-                            break;
-                        }
-
-                        // 提取文件路径
-                        current_file = buffer.substr(file_pos + 5, end_pos - (file_pos + 5));
-                        std::cerr << "[Replication] Found file: " << current_file << std::endl;
-                        pos = end_pos + 2;
-
-                        // 创建文件目录
-                        std::string file_dir = snapshot_path + "/" + std::filesystem::path(current_file).parent_path().string();
-                        std::filesystem::create_directories(file_dir);
-                    }
-                    else if (current_file_size == 0)
-                    {
-                        // 查找文件大小
-                        size_t size_pos = buffer.find("\r\n", pos);
-                        if (size_pos == std::string::npos)
-                        {
-                            std::cerr << "[Replication] Waiting for file size" << std::endl;
-                            break;
-                        }
-
-                        // 提取文件大小
-                        std::string size_str = buffer.substr(pos, size_pos - pos);
-                        current_file_size = std::stoull(size_str);
-                        std::cerr << "[Replication] Found file size: " << current_file_size << std::endl;
-                        pos = size_pos + 2;
-
-                        // 打开文件流
-                        std::string file_path = snapshot_path + "/" + current_file;
-                        current_file_stream.open(file_path, std::ios::binary);
-                        if (!current_file_stream.is_open())
-                        {
-                            std::cerr << "[Replication] Failed to open file " << current_file << " for writing" << std::endl;
-                            std::filesystem::remove_all(snapshot_path);
-                            connected_to_master_ = false;
-                            return;
-                        }
-                    }
-                    else if (current_file_stream.is_open())
-                    {
-                        // 写入文件内容
-                        size_t bytes_to_write = std::min(buffer.size() - pos, static_cast<size_t>(current_file_size));
-                        std::cerr << "[Replication] Writing " << bytes_to_write << " bytes to file " << current_file << std::endl;
-                        current_file_stream.write(buffer.data() + pos, bytes_to_write);
-                        current_file_size -= bytes_to_write;
-                        pos += bytes_to_write;
-
-                        // 检查文件是否写入完成
-                        if (current_file_size == 0)
-                        {
-                            std::cerr << "[Replication] File " << current_file << " written successfully" << std::endl;
-                            current_file_stream.close();
-                            current_file.clear();
-                            // 重置文件大小
-                            current_file_size = 0;
-                        }
-                    }
-                }
-
-                // 保留未处理的数据
-                if (pos < buffer.size())
-                {
-                    std::cerr << "[Replication] Keeping unprocessed data from position " << pos << " to " << buffer.size() << std::endl;
-                    buffer = buffer.substr(pos);
-                }
-                else
-                {
-                    std::cerr << "[Replication] Buffer processed completely, clearing" << std::endl;
-                    buffer.clear();
-                }
+                continue;
             }
+            if (status != RecvStatus::Ok)
+            {
+                std::cerr << "[Replication] Connection lost while receiving snapshot" << std::endl;
+                std::filesystem::remove_all(download_dir, ec);
+                return false;
+            }
+
+            if (line == "SNAPSHOT_START")
+            {
+                continue;
+            }
+            if (line == "SNAPSHOT_END")
+            {
+                break;
+            }
+            if (line.rfind("FILE:", 0) == 0)
+            {
+                const std::string relative = line.substr(5);
+
+                std::string size_line;
+                do
+                {
+                    status = ReceiveLine(size_line);
+                } while (status == RecvStatus::Timeout && running_);
+                if (status != RecvStatus::Ok)
+                {
+                    std::filesystem::remove_all(download_dir, ec);
+                    return false;
+                }
+
+                size_t file_size = 0;
+                try
+                {
+                    file_size = static_cast<size_t>(std::stoull(size_line));
+                }
+                catch (const std::exception &)
+                {
+                    std::cerr << "[Replication] Invalid file size: " << size_line << std::endl;
+                    std::filesystem::remove_all(download_dir, ec);
+                    return false;
+                }
+
+                const std::string target = download_dir + "/" + relative;
+                std::filesystem::create_directories(std::filesystem::path(target).parent_path(), ec);
+
+                std::ofstream out(target, std::ios::binary | std::ios::trunc);
+                if (!out.is_open())
+                {
+                    std::cerr << "[Replication] Failed to create " << target << std::endl;
+                    std::filesystem::remove_all(download_dir, ec);
+                    return false;
+                }
+
+                size_t written = 0;
+                while (written < file_size && running_)
+                {
+                    std::string chunk;
+                    status = ReceiveBytes(std::min<size_t>(file_size - written, 64 * 1024), chunk);
+                    if (status == RecvStatus::Timeout)
+                    {
+                        continue;
+                    }
+                    if (status != RecvStatus::Ok)
+                    {
+                        std::cerr << "[Replication] Connection lost while receiving file " << relative << std::endl;
+                        out.close();
+                        std::filesystem::remove_all(download_dir, ec);
+                        return false;
+                    }
+                    out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+                    written += chunk.size();
+                }
+                out.close();
+                continue;
+            }
+
+            // HEARTBEAT / +OK 等：直接忽略，保证流不会因为无关行而错位
         }
-        catch (const std::exception &e)
+
+        if (!running_)
         {
-            std::cerr << "[Replication] Failed to receive snapshot: " << e.what() << std::endl;
-            CloseConnection(master_fd_);
-            master_fd_ = -1;
-            connected_to_master_ = false;
+            std::filesystem::remove_all(download_dir, ec);
+            return false;
         }
+
+        std::cerr << "[Replication] Snapshot downloaded, loading into storage" << std::endl;
+        uint64_t sequence = 0;
+        if (!storage_->LoadSnapshot(download_dir, &sequence))
+        {
+            std::cerr << "[Replication] Failed to load snapshot" << std::endl;
+            std::filesystem::remove_all(download_dir, ec);
+            return false;
+        }
+
+        replication_offset_ = sequence;
+        std::filesystem::remove_all(download_dir, ec);
+
+        // 确认落盘完成，主库才会开始发 WAL
+        if (!SendAll(master_fd_, "*1\r\n$12\r\nSNAPSHOT_ACK\r\n"))
+        {
+            std::cerr << "[Replication] Failed to send SNAPSHOT_ACK" << std::endl;
+            return false;
+        }
+
+        std::cerr << "[Replication] Snapshot loaded at sequence " << sequence << std::endl;
+        return true;
     }
 
-    void ReplicationManager::ReceiveWALEntries()
+    RecvStatus ReplicationManager::ReceiveWALEntries()
     {
         if (master_fd_ == -1 || !connected_to_master_)
         {
-            return;
+            return RecvStatus::Closed;
         }
 
-        try
+        while (running_)
         {
-            // 接收WAL条目数据
-            std::string buffer;
-            while (true)
+            std::string line;
+            RecvStatus status = ReceiveLine(line);
+            if (status != RecvStatus::Ok)
             {
-                // 接收数据
-                std::string data;
-                if (!ReceiveData(master_fd_, data))
-                {
-                    std::cerr << "[Replication] Failed to receive WAL entries" << std::endl;
-                    connected_to_master_ = false;
-                    return;
-                }
-
-                buffer.append(data);
-
-                // 处理缓冲区中的数据
-                size_t pos = 0;
-                while (pos < buffer.size())
-                {
-                    // 查找WAL_SYNC命令
-                    size_t wal_sync_pos = buffer.find("WAL_SYNC\r\n", pos);
-                    if (wal_sync_pos == std::string::npos)
-                    {
-                        break;
-                    }
-                    pos = wal_sync_pos + 10; // 跳过 "WAL_SYNC\r\n"
-
-                    // 查找数据大小
-                    size_t size_pos = buffer.find("\r\n", pos);
-                    if (size_pos == std::string::npos)
-                    {
-                        break;
-                    }
-
-                    // 提取数据大小
-                    std::string size_str = buffer.substr(pos, size_pos - pos);
-                    size_t data_size = std::stoull(size_str);
-                    pos = size_pos + 2;
-
-                    // 检查缓冲区是否有足够的数据
-                    if (buffer.size() - pos < data_size)
-                    {
-                        break;
-                    }
-
-                    // 提取WAL条目数据
-                    std::string entry_data = buffer.substr(pos, data_size);
-                    pos += data_size;
-
-                    // 反序列化WAL条目
-                    WALEntry entry = WALEntry::deserialize(entry_data);
-
-                    // 重放WAL条目
-                    ReplayWALEntry(entry);
-
-                    // 更新复制位点
-                    replication_offset_ = entry.timestamp;
-                }
-
-                // 保留未处理的数据
-                if (pos < buffer.size())
-                {
-                    buffer = buffer.substr(pos);
-                }
-                else
-                {
-                    buffer.clear();
-                }
+                return status;
             }
+
+            if (line != "WAL_SYNC")
+            {
+                // HEARTBEAT 等控制帧：忽略
+                continue;
+            }
+
+            std::string size_line;
+            do
+            {
+                status = ReceiveLine(size_line);
+            } while (status == RecvStatus::Timeout && running_);
+            if (status != RecvStatus::Ok)
+            {
+                return status;
+            }
+
+            size_t size = 0;
+            try
+            {
+                size = static_cast<size_t>(std::stoull(size_line));
+            }
+            catch (const std::exception &)
+            {
+                std::cerr << "[Replication] Invalid WAL frame size: " << size_line << std::endl;
+                return RecvStatus::Closed;
+            }
+
+            std::string data;
+            do
+            {
+                status = ReceiveBytes(size, data);
+            } while (status == RecvStatus::Timeout && running_);
+            if (status != RecvStatus::Ok)
+            {
+                return status;
+            }
+
+            ReplayWALEntry(WALEntry::deserialize(data));
         }
-        catch (const std::exception &e)
-        {
-            std::cerr << "[Replication] Failed to receive WAL entries: " << e.what() << std::endl;
-            connected_to_master_ = false;
-        }
+
+        return RecvStatus::Closed;
     }
 
     void ReplicationManager::ReplayWALEntry(const WALEntry &entry)
     {
-        // 根据WAL条目类型执行相应的操作
+        // 保留主库时间戳，避免主从版本序分叉（Task 10 改为 ApplyReplicatedEntry）
         switch (entry.type)
         {
         case WALEntry::Type::PUT:
@@ -729,148 +962,152 @@ namespace core
             break;
         }
 
-        // 更新复制位点
         replication_offset_ = entry.timestamp;
     }
 
-    bool ReplicationManager::SendData(int fd, const std::string &data)
+    void ReplicationManager::SendSlaveHeartbeat()
     {
-        ssize_t sent = send(static_cast<SOCKET>(fd), data.c_str(), static_cast<int>(data.size()), 0);
-        if (sent == -1)
+        if (master_fd_ == -1)
         {
-            std::cerr << "[Replication] Failed to send data" << std::endl;
-            return false;
+            return;
         }
-        return static_cast<size_t>(sent) == data.size();
+        // 必须是 RESP 帧：主库 Parser 要求以 * 开头
+        SendAll(master_fd_, "*1\r\n$9\r\nHEARTBEAT\r\n");
     }
 
-    bool ReplicationManager::ReceiveData(int fd, std::string &data)
-    {
-        char buffer[4096];
-        ssize_t received = recv(static_cast<SOCKET>(fd), buffer, sizeof(buffer), 0);
-        if (received == -1)
-        {
-            std::cerr << "[Replication] Failed to receive data" << std::endl;
-            return false;
-        }
-        else if (received == 0)
-        {
-            return false;
-        }
+    // ---- 命令入口（Reactor 线程） ----
 
-        data.append(buffer, received);
-        return true;
-    }
-
-    void ReplicationManager::CloseConnection(int fd)
+    bool ReplicationManager::HandleReplicationCommand(const std::string &command, const std::string &data,
+                                                      std::string &response, int fd, const std::string &addr,
+                                                      uint16_t port)
     {
-        if (fd != -1)
-        {
-            tk_close_fd(fd);
-        }
-    }
+        (void)data;
 
-    // 修改 HandleReplicationCommand 方法，确保它在处理从节点的请求时，正确发送响应，并处理任何可能的错误
-    bool ReplicationManager::HandleReplicationCommand(const std::string &command, const std::string &data, std::string &response, int fd, const std::string &addr, uint16_t port)
-    {
         if (command == "REPLICA")
         {
-            // 从节点请求成为主节点的从节点
             response = "+OK\r\n";
-            // 发送响应到从节点
-            if (fd != -1)
+            // 裸 +OK 必须同步发一次，保证它在快照数据之前到达
+            if (fd != -1 && !SendAll(fd, response))
             {
-                if (!SendData(fd, response))
-                {
-                    std::cerr << "[Replication] Failed to send response for REPLICA command" << std::endl;
-                    CloseConnection(fd);
-                    return false;
-                }
+                std::cerr << "[Replication] Failed to send REPLICA response" << std::endl;
+                return false;
             }
-            // 处理从节点连接，但是只有在文件描述符有效的情况下
             if (fd != -1 && !addr.empty() && port != 0)
             {
                 HandleSlaveConnection(fd, addr, port);
             }
-            else
-            {
-                std::cerr << "[Replication] Invalid slave connection parameters: fd=" << fd << ", addr=" << addr << ", port=" << port << std::endl;
-            }
             return true;
         }
-        else if (command == "SNAPSHOT")
+
+        if (command == "SNAPSHOT")
         {
-            // 从节点请求快照
             response = "+OK\r\n";
-            // 发送响应到从节点
-            if (fd != -1)
+            if (fd != -1 && !SendAll(fd, response))
             {
-                if (!SendData(fd, response))
+                std::cerr << "[Replication] Failed to send SNAPSHOT response" << std::endl;
+                return false;
+            }
+
+            SlavePtr slave;
+            {
+                std::lock_guard<std::mutex> lock(slaves_mutex_);
+                for (const auto &existing : slaves_)
                 {
-                    std::cerr << "[Replication] Failed to send response for SNAPSHOT command" << std::endl;
-                    CloseConnection(fd);
-                    return false;
+                    if (existing->fd == fd)
+                    {
+                        slave = existing;
+                        break;
+                    }
                 }
             }
-            // 发送快照，但是只有在文件描述符有效的情况下
-            if (fd != -1 && !addr.empty() && port != 0)
+            if (!slave)
             {
-                SendSnapshot(fd, addr, port);
+                if (fd == -1 || addr.empty() || port == 0)
+                {
+                    std::cerr << "[Replication] Invalid snapshot request parameters" << std::endl;
+                    return false;
+                }
+                HandleSlaveConnection(fd, addr, port);
+                std::lock_guard<std::mutex> lock(slaves_mutex_);
+                for (const auto &existing : slaves_)
+                {
+                    if (existing->fd == fd)
+                    {
+                        slave = existing;
+                        break;
+                    }
+                }
             }
-            else
+            if (!slave)
             {
-                std::cerr << "[Replication] Invalid snapshot request parameters: fd=" << fd << ", addr=" << addr << ", port=" << port << std::endl;
+                return false;
             }
+
+            {
+                std::lock_guard<std::mutex> lock(slaves_mutex_);
+                slave->state = SlaveState::SYNCING;
+            }
+
+            // 入队后立即返回，不阻塞事件循环
+            {
+                std::lock_guard<std::mutex> lock(snapshot_mutex_);
+                snapshot_queue_.push_back(slave);
+            }
+            snapshot_cv_.notify_one();
             return true;
         }
-        else if (command == "WAL_SYNC")
+
+        if (command == "HEARTBEAT")
         {
-            // 主节点发送WAL条目
-            // 这里需要处理WAL条目
-            response = "+OK\r\n";
-            // 发送响应到从节点
-            if (fd != -1)
+            // 只更新活跃时间，不回任何字节（避免额外流量与帧错位）
+            std::lock_guard<std::mutex> lock(slaves_mutex_);
+            for (const auto &slave : slaves_)
             {
-                if (!SendData(fd, response))
+                if (slave->fd == fd)
                 {
-                    std::cerr << "[Replication] Failed to send response for WAL_SYNC command" << std::endl;
-                    CloseConnection(fd);
-                    return false;
+                    slave->last_heartbeat = std::chrono::steady_clock::now();
+                    break;
                 }
             }
+            response.clear();
             return true;
         }
-        else if (command == "HEARTBEAT")
+
+        if (command == "WAL_SYNC")
         {
-            // 心跳命令
-            response = "+OK\r\n";
-            // 发送响应到从节点
-            if (fd != -1)
-            {
-                if (!SendData(fd, response))
-                {
-                    std::cerr << "[Replication] Failed to send response for HEARTBEAT command" << std::endl;
-                    CloseConnection(fd);
-                    return false;
-                }
-            }
+            response.clear();
             return true;
         }
-        else
+
+        response = "-ERR unknown replication command\r\n";
+        return false;
+    }
+
+    bool ReplicationManager::HandleSnapshotAck(int fd)
+    {
+        std::lock_guard<std::mutex> lock(slaves_mutex_);
+        for (const auto &slave : slaves_)
         {
-            response = "-ERR unknown replication command\r\n";
-            // 发送响应到从节点
-            if (fd != -1)
+            if (slave->fd != fd)
             {
-                if (!SendData(fd, response))
-                {
-                    std::cerr << "[Replication] Failed to send response for unknown command" << std::endl;
-                    CloseConnection(fd);
-                    return false;
-                }
+                continue;
             }
-            return false;
+            if (slave->state != SlaveState::WAIT_ACK)
+            {
+                return false;
+            }
+            slave->state = SlaveState::RUNNING;
+            slave->last_heartbeat = std::chrono::steady_clock::now();
+            if (slave->wal_pin != 0)
+            {
+                storage_->UpdateWALPin(slave->wal_pin, slave->next_sequence);
+            }
+            std::cerr << "[Replication] Slave " << slave->address << ":" << slave->port
+                      << " acknowledged snapshot, incremental sync starts at "
+                      << slave->next_sequence << std::endl;
+            return true;
         }
+        return false;
     }
 
     std::string ReplicationManager::GetReplicationStatus() const
@@ -879,22 +1116,24 @@ namespace core
 
         if (IsMaster())
         {
+            std::lock_guard<std::mutex> lock(slaves_mutex_);
             ss << "# Replication\n";
             ss << "role: master\n";
             ss << "slave_count: " << slaves_.size() << "\n";
-
-            std::lock_guard<std::mutex> lock(slaves_mutex_);
             for (size_t i = 0; i < slaves_.size(); ++i)
             {
                 const auto &slave = slaves_[i];
-                ss << "slave" << i << ": address=" << slave.address << ", port=" << slave.port << ", state=";
-                switch (slave.state)
+                ss << "slave" << i << ": address=" << slave->address << ", port=" << slave->port << ", state=";
+                switch (slave->state)
                 {
                 case SlaveState::CONNECTING:
                     ss << "connecting";
                     break;
                 case SlaveState::SYNCING:
                     ss << "syncing";
+                    break;
+                case SlaveState::WAIT_ACK:
+                    ss << "wait_ack";
                     break;
                 case SlaveState::RUNNING:
                     ss << "running";
@@ -903,7 +1142,7 @@ namespace core
                     ss << "disconnected";
                     break;
                 }
-                ss << ", offset=" << slave.replication_offset << "\n";
+                ss << ", next_sequence=" << slave->next_sequence << "\n";
             }
         }
         else if (IsSlave())
@@ -923,20 +1162,18 @@ namespace core
     {
         if (IsMaster())
         {
-            // 检查从节点状态
             std::lock_guard<std::mutex> lock(slaves_mutex_);
             for (const auto &slave : slaves_)
             {
-                if (slave.state != SlaveState::RUNNING)
+                if (slave->state != SlaveState::RUNNING)
                 {
                     return false;
                 }
             }
             return true;
         }
-        else if (IsSlave())
+        if (IsSlave())
         {
-            // 检查是否连接到主节点
             return connected_to_master_;
         }
         return true;

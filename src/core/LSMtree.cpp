@@ -1261,6 +1261,17 @@ namespace core
         return true;
     }
 
+    bool LSMtree::LoadSnapshot(const std::string &snapshot_path, uint64_t *out_sequence)
+    {
+        // 临时实现：Task 10 会替换为两阶段加载（先校验、再切换）并返回快照点
+        const bool ok = LoadSnapshot(snapshot_path);
+        if (ok && out_sequence != nullptr)
+        {
+            *out_sequence = next_sequence();
+        }
+        return ok;
+    }
+
     void LSMtree::SetReplicationManager(const std::shared_ptr<ReplicationManager> &replication_manager)
     {
         replication_manager_ = replication_manager;

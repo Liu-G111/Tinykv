@@ -26,6 +26,14 @@ add_executable(test_snapshot_materialize test_snapshot_materialize.cpp)
 target_link_libraries(test_snapshot_materialize PRIVATE tinykv)
 add_test(NAME snapshot_materialize COMMAND test_snapshot_materialize)
 
+add_executable(test_sendall test_sendall.cpp)
+target_link_libraries(test_sendall PRIVATE tinykv)
+if(WIN32)
+    target_link_libraries(test_sendall PRIVATE ws2_32)
+endif()
+add_test(NAME sendall COMMAND test_sendall)
+
+
 
 
 

@@ -216,7 +216,16 @@ namespace Reactors
 
         sub_loop_.RemoveChannel(conn->fd);
 
-        tk_close_fd(conn->fd);
+        // 复制连接由 ReplicationManager 持有：由它在 io_mutex 下关闭 fd，
+        // 避免与快照/增量发送线程并发操作同一个 socket
+        if (replication_manager_ && replication_manager_->OwnsFd(conn->fd))
+        {
+            replication_manager_->CloseSlaveConnection(conn->fd);
+        }
+        else
+        {
+            tk_close_fd(conn->fd);
+        }
 
         connections_.erase(conn->fd);
 

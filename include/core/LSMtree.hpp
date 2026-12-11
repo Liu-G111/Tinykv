@@ -201,6 +201,8 @@ namespace core
 
         bool CreateSnapshot(const std::string &snapshot_path);  // 创建快照
         bool LoadSnapshot(const std::string &snapshot_path);    // 从快照加载数据
+        // 从快照加载并返回快照点序列号（从库用来对齐增量位点）
+        bool LoadSnapshot(const std::string &snapshot_path, uint64_t *out_sequence);
 
         // 快照物化辅助（备份接口与测试使用）
         bool WriteSnapshotMetadata(const std::string &dir, uint64_t sequence);
