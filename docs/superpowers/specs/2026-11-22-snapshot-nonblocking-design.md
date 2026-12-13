@@ -569,10 +569,20 @@ io_mutex_         ->  (只做 socket IO)
   compaction 的读/写阶段移到锁外，只保留元数据替换的临界区。~~
   **已解决（2026-12-13）**：`compact_level` 拆成“判定+取表快照 / 锁外合并 / 安装”
   三段。实测单次写延迟峰值从 795ms 降到约 60ms。
-- **新的最大写停顿来自 MemTable 轮转**：`switch_memtable()` 在 `operation_mutex_`
+- ~~**新的最大写停顿来自 MemTable 轮转**：`switch_memtable()` 在 `operation_mutex_`
   内做两次整表拷贝（`scan_all` 一次、`push_back` 进 immutable 列表一次），
-  32MB MemTable 实测持锁 43~47ms。后续可让 `MemTableRotation` 共享
-  `shared_ptr<const std::vector<Entry>>`，把轮转和 `oldest_immutable()` 都变成拷指针。
+  32MB MemTable 实测持锁 43~47ms。~~
+  **已解决（2026-12-13）**：`MemTableRotation::entries` 改为
+  `shared_ptr<const std::vector<Entry>>`。轮转只物化一次，immutable 列表、刷盘线程、
+  快照捕获共享同一个指针。实测：`switch_memtable` 32.7ms → 24ms（只剩一次物化），
+  `oldest_immutable()` 12.8ms → 0µs；compaction 场景下的写延迟峰值 59ms → 27~31ms，
+  快照场景下的写延迟峰值 2~29ms → 0.35~0.49ms。
+- 仍留一处整表物化：`switch_memtable()` 在锁内 `scan_all()` 复制活跃 MemTable
+  （32MB 约 24ms）。彻底去掉需要“锁内换出 skiplist、锁外再扫描”，
+  即 `MemTableRotation` 持有待物化的表对象而不是条目向量。
+- 快照捕获仍会把未刷盘条目拼成一份新 vector（`immutable_entries()`），
+  同样的 32MB 级别开销。改成收集 `shared_ptr` 即可，但 `SnapshotCapture`
+  的消费方（快照物化）需要跟着改。
 - 从库 `LoadSnapshot` 仍阻塞从库读和复制应用；后续可改为“新目录加载 + 原子切换 + 重开”。
 - 单文件 WAL 在从库长期落后时会持续增长；后续可做分段 WAL 和按 pin 回收。
 - 快照捕获会复制所有未刷盘条目；若 immutable 积压，捕获时间会变长。后续可限制

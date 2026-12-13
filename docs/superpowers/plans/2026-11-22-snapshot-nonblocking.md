@@ -1331,6 +1331,16 @@ git commit -m "test: cover snapshot and incremental replication end to end"
    COMPACTING，写路径又要求 `state_ == RUNNING`，所以永远返回 false）。
    新增 `test_compaction_nonblocking.cpp` 覆盖：修前单次写被压缩挡住 795ms，
    修后峰值约 59ms，且 32000 次写入零失败、抽样读校验通过。
-7. **Linux 构建未验证**：本机只有 MinGW。已把新增代码的 socket 句柄统一走
+7. **MemTable 轮转改为共享快照（2026-12-13，续 §12 第六条）**：
+   `MemTableRotation::entries` 从 `std::vector<Entry>` 改为
+   `shared_ptr<const std::vector<Entry>>`，并加 `items()/size()/empty()` 访问器
+   （`entries` 为空时也安全）。轮转只 `scan_all` 物化一次，
+   immutable 列表 / 刷盘线程 / 快照捕获只拷指针。
+   新增 `test_rotation_shared.cpp`：断言 `use_count() >= 2`（结构性）+
+   `oldest_immutable()` < 1ms（修前实测 12.8ms）。
+   顺带修了 `SSTable::file_size()` 用会抛异常的 `file_size` 重载 ——
+   目录被清理后后台线程会 `terminate`（`snapshot_nonblocking` 暴露过），
+   改成 `error_code` 版本返回 0。
+8. **Linux 构建未验证**：本机只有 MinGW。已把新增代码的 socket 句柄统一走
    `TK_SOCK`，并给 POSIX 分支补了 `typedef int SOCKET;`，但仓库内仍有历史
    代码使用 `static_cast<SOCKET>`，Linux 上能否编过需要实际跑一次确认。
