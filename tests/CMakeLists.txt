@@ -70,3 +70,8 @@ add_executable(test_compaction_nonblocking test_compaction_nonblocking.cpp)
 target_link_libraries(test_compaction_nonblocking PRIVATE tinykv)
 add_test(NAME compaction_nonblocking COMMAND test_compaction_nonblocking)
 set_tests_properties(compaction_nonblocking PROPERTIES TIMEOUT 300)
+
+add_executable(test_rotation_shared test_rotation_shared.cpp)
+target_link_libraries(test_rotation_shared PRIVATE tinykv)
+add_test(NAME rotation_shared COMMAND test_rotation_shared)
+set_tests_properties(rotation_shared PROPERTIES TIMEOUT 120)

@@ -533,7 +533,7 @@ namespace core
     {
         // 第一段：无锁创建 SSTable（磁盘 IO 不持 operation_mutex_）
         uint64_t max_ts = 0;
-        for (const auto &entry : rotation.entries)
+        for (const auto &entry : rotation.items())
         {
             if (entry.timestamp > max_ts)
             {
@@ -542,10 +542,10 @@ namespace core
         }
 
         std::shared_ptr<SSTable> sstable;
-        if (!rotation.entries.empty())
+        if (!rotation.empty())
         {
             std::string file_path = generate_sstable_filename(0, next_file_timestamp());
-            sstable = SSTable::Create_from_MemTable(file_path, rotation.entries, 0);
+            sstable = SSTable::Create_from_MemTable(file_path, rotation.items(), 0);
             if (!sstable)
             {
                 std::cerr << "LSMtree::flush_memtable: Failed to create SSTable" << std::endl;
@@ -564,7 +564,7 @@ namespace core
         }
 
         // 推进刷盘水位后再尝试条件截断
-        if (!rotation.entries.empty())
+        if (!rotation.empty())
         {
             int64_t prev = flushed_through_.load();
             while (static_cast<int64_t>(max_ts) > prev &&
@@ -930,7 +930,7 @@ namespace core
 
         auto rotation = memtable_manager_->switch_memtable();
         capture.memtable_entries.insert(capture.memtable_entries.end(),
-                                        rotation.entries.begin(), rotation.entries.end());
+                                        rotation.items().begin(), rotation.items().end());
 
         // 这次轮转产生的 immutable 也要由刷盘线程回收；快照捕获不算写操作，
         // 不会走 Put 的通知路径，必须在这里唤醒刷盘线程

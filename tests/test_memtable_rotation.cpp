@@ -6,7 +6,7 @@ int main() {
     core::MemTableManager mgr(1 << 20);
     CHECK(mgr.Put("k", "old", 0));
     auto r1 = mgr.switch_memtable();
-    CHECK(r1.entries.size() == 1);
+    CHECK(r1.size() == 1);
     CHECK(mgr.Put("k", "new", 1));
     auto r2 = mgr.switch_memtable();
     CHECK(r1.id != r2.id);

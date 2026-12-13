@@ -69,6 +69,8 @@ int main() {
     }
     CHECK(!lsm.Get("key_missing").has_value());
 
+    // 先停后台线程再删目录：否则压缩/刷盘线程会往已删除的目录里写文件
+    CHECK(lsm.close());
     test::remove_dir(dir);
     std::cout << "compaction_nonblocking OK" << std::endl;
     return 0;

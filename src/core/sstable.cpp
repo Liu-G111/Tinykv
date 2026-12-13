@@ -447,7 +447,15 @@ std::pair<std::string, std::string> SSTable::key_range() const
 
 size_t SSTable::file_size() const
 {
-    return std::filesystem::file_size(file_path_);
+    // 用 error_code 版本：后台刷盘/压缩线程会在 add_sstable / remove_sstable 里调用它，
+    // 文件可能已经被并发的 shared_ptr 析构删除（或目录被清理）。抛异常会直接 terminate。
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(file_path_, ec);
+    if (ec)
+    {
+        return 0;
+    }
+    return static_cast<size_t>(size);
 }
 
 // SSTableManager implementation

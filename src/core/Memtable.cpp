@@ -366,7 +366,7 @@ namespace core
 
         for (const auto &immutable : immutable_memtables_)
         {
-            for (const auto &entry : immutable.entries)
+            for (const auto &entry : immutable.items())
             {
                 if (entry.key == key)
                 {
@@ -402,7 +402,7 @@ namespace core
         // 扫描所有不可变MemTable（包括删除标记）
         for (const auto &immutable : immutable_memtables_)
         {
-            for (const auto &entry : immutable.entries)
+            for (const auto &entry : immutable.items())
             {
                 if (entry.key >= start_key && entry.key <= end_key)
                 {
@@ -442,23 +442,31 @@ namespace core
         return memtable_->MemoryUsage() >= max_size_;
     }
 
+    const std::vector<Entry> &MemTableRotation::items() const
+    {
+        static const std::vector<Entry> kEmpty;
+        return entries ? *entries : kEmpty;
+    }
+
     MemTableRotation MemTableManager::switch_memtable()
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
-        // 扫描当前MemTable的所有条目（包括删除标记）
-        auto entries = memtable_->scan_all("", "");
+        // 扫描当前MemTable的所有条目（包括删除标记），做成一份只读快照。
+        // 这是本函数唯一一次整表物化；之后所有使用者共享同一个 shared_ptr。
+        auto snapshot = std::make_shared<const std::vector<Entry>>(memtable_->scan_all("", ""));
 
         // 添加到不可变MemTable列表（FIFO），分配单调递增的轮转 id
         MemTableRotation rotation;
         rotation.id = next_rotation_id_++;
-        rotation.entries = std::move(entries);
-        immutable_memtables_.push_back(rotation);
+        rotation.entries = snapshot;
+        immutable_memtables_.push_back(std::move(rotation));
 
         // 创建新的活跃MemTable
         memtable_ = std::make_unique<SkipListMemTable>();
 
-        return rotation;
+        // 返回同一份快照的另一个引用（只拷指针）
+        return immutable_memtables_.back();
     }
 
     size_t MemTableManager::active_memtable_size() const
@@ -508,12 +516,12 @@ namespace core
         size_t total = 0;
         for (const auto &rotation : immutable_memtables_)
         {
-            total += rotation.entries.size();
+            total += rotation.size();
         }
         result.reserve(total);
         for (const auto &rotation : immutable_memtables_)
         {
-            result.insert(result.end(), rotation.entries.begin(), rotation.entries.end());
+            result.insert(result.end(), rotation.items().begin(), rotation.items().end());
         }
         return result;
     }

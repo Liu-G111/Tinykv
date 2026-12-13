@@ -57,6 +57,8 @@ int main() {
     CHECK(writes.load() > 10);              // 写线程没有被长时间饿死
     CHECK(max_latency_us.load() < 200000);  // 单次写延迟 < 200ms
 
+    // 先停后台线程再删目录：否则压缩/刷盘线程会往已删除的目录里写文件
+    CHECK(lsm.close());
     test::remove_dir(dir);
     std::cout << "snapshot_nonblocking OK" << std::endl;
     return 0;

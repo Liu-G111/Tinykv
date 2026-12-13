@@ -99,7 +99,14 @@ namespace core
     struct MemTableRotation
     {
         uint64_t id = 0;
-        std::vector<Entry> entries;
+        // 轮转时的只读条目快照。用 shared_ptr 共享同一份数据：immutable 列表、
+        // 刷盘线程、快照捕获都只拷指针，不再各复制一份整表（32MB 表拷一次要 10ms+）。
+        std::shared_ptr<const std::vector<Entry>> entries;
+
+        // entries 未设置时也安全（视为空）
+        const std::vector<Entry> &items() const;
+        size_t size() const { return items().size(); }
+        bool empty() const { return items().empty(); }
     };
 
     // MemTable管理器
@@ -169,7 +176,7 @@ namespace core
 
             for (const auto &immutable : immutable_memtables_)
             {
-                for (const auto &entry : immutable.entries)
+                for (const auto &entry : immutable.items())
                 {
                     if (entry.key == key)
                     {
