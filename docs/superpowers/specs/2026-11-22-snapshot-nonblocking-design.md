@@ -37,6 +37,7 @@ SubReactor 上的其他连接也会停住。
 
 - 不改变 `Get/Scan` 仍与写串行的现状（`operation_mutex_` 不做细粒度拆分）。
 - 不解决 compaction 长时间持 `operation_mutex_` 的问题（另一个独立问题，见 §12）。
+  → 后续单独完成（2026-12-13，见 §12 第一条）。
 - 不实现多段 WAL / WAL 归档。保持单文件 WAL；必要时跳过截断，允许 WAL 增长。
 - 不实现从库原子目录切换；`LoadSnapshot` 期间从库的复制应用和客户端读都会被
   `operation_mutex_` 阻塞（从库本身只读，见 §6.11），这是本期接受的行为。
@@ -564,8 +565,14 @@ io_mutex_         ->  (只做 socket IO)
 
 ## 12. 已知限制与后续工作
 
-- compaction 仍持 `operation_mutex_` 完成读写，期间写会被阻塞；后续可把
-  compaction 的读/写阶段移到锁外，只保留元数据替换的临界区。
+- ~~compaction 仍持 `operation_mutex_` 完成读写，期间写会被阻塞；后续可把
+  compaction 的读/写阶段移到锁外，只保留元数据替换的临界区。~~
+  **已解决（2026-12-13）**：`compact_level` 拆成“判定+取表快照 / 锁外合并 / 安装”
+  三段。实测单次写延迟峰值从 795ms 降到约 60ms。
+- **新的最大写停顿来自 MemTable 轮转**：`switch_memtable()` 在 `operation_mutex_`
+  内做两次整表拷贝（`scan_all` 一次、`push_back` 进 immutable 列表一次），
+  32MB MemTable 实测持锁 43~47ms。后续可让 `MemTableRotation` 共享
+  `shared_ptr<const std::vector<Entry>>`，把轮转和 `oldest_immutable()` 都变成拷指针。
 - 从库 `LoadSnapshot` 仍阻塞从库读和复制应用；后续可改为“新目录加载 + 原子切换 + 重开”。
 - 单文件 WAL 在从库长期落后时会持续增长；后续可做分段 WAL 和按 pin 回收。
 - 快照捕获会复制所有未刷盘条目；若 immutable 积压，捕获时间会变长。后续可限制

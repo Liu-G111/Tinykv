@@ -1325,6 +1325,12 @@ git commit -m "test: cover snapshot and incremental replication end to end"
    这比计划里"只加 SendAll"更彻底，也顺手修掉了原 `+15` 偏移与心跳污染。
 5. **额外测试**：`test_snapshot_nonblocking.cpp`（规格 §9.2），实测捕获期间
    最大写延迟 2~29ms，38k+ 次写入无失败；延迟峰值来自 compaction（§12 已知限制）。
-6. **Linux 构建未验证**：本机只有 MinGW。已把新增代码的 socket 句柄统一走
+6. **compaction 锁外化（2026-12-13，规格 §12 后续项）**：`compact_level` 拆成
+   “短锁判定+取表快照 / 锁外合并 / 短锁安装”三段；`is_compacting()` 改为独立的
+   `compaction_active_` 标志（原先用 `state_ == COMPACTING`，但 `state_` 从不置为
+   COMPACTING，写路径又要求 `state_ == RUNNING`，所以永远返回 false）。
+   新增 `test_compaction_nonblocking.cpp` 覆盖：修前单次写被压缩挡住 795ms，
+   修后峰值约 59ms，且 32000 次写入零失败、抽样读校验通过。
+7. **Linux 构建未验证**：本机只有 MinGW。已把新增代码的 socket 句柄统一走
    `TK_SOCK`，并给 POSIX 分支补了 `typedef int SOCKET;`，但仓库内仍有历史
    代码使用 `static_cast<SOCKET>`，Linux 上能否编过需要实际跑一次确认。
