@@ -65,3 +65,8 @@ set_tests_properties(e2e_replication PROPERTIES TIMEOUT 120)
 add_executable(test_snapshot_nonblocking test_snapshot_nonblocking.cpp)
 target_link_libraries(test_snapshot_nonblocking PRIVATE tinykv)
 add_test(NAME snapshot_nonblocking COMMAND test_snapshot_nonblocking)
+
+add_executable(test_compaction_nonblocking test_compaction_nonblocking.cpp)
+target_link_libraries(test_compaction_nonblocking PRIVATE tinykv)
+add_test(NAME compaction_nonblocking COMMAND test_compaction_nonblocking)
+set_tests_properties(compaction_nonblocking PROPERTIES TIMEOUT 300)

@@ -663,59 +663,95 @@ namespace core
         return wal_->TryClear();
     }
 
+    // 压缩分三段：
+    //   1) 短临界区：判定是否需要压缩 + 取输入表的 shared_ptr 快照
+    //   2) 锁外：读旧表、合并、写新表（磁盘 IO 不持 operation_mutex_）
+    //   3) 短临界区：新表挂到下一层、从本层摘掉输入表
+    // 第 2 段期间输入表仍挂在本层，读路径照常能找到数据；
+    // 摘除后表的文件由最后一个 shared_ptr 析构释放，正在读的请求不会被删文件影响。
     bool LSMtree::compact_level(int level)
     {
-        std::lock_guard<std::mutex> lock(operation_mutex_);
-
         if (level >= config_.max_levels - 1)
         {
             return true;
         }
 
-        auto current_level = sstable_levels_[level];
-        auto next_level = sstable_levels_[level + 1];
+        std::shared_ptr<SSTableManager> current_level;
+        std::shared_ptr<SSTableManager> next_level;
+        std::vector<std::shared_ptr<SSTable>> sstables_to_compact;
 
-        // 检查是否需要压缩
-        if (level == 0)
+        // ---- 第一段：判定 + 取输入表快照 ----
         {
-            if (current_level->sstable_count() < config_.level0_max_tables)
+            std::lock_guard<std::mutex> lock(operation_mutex_);
+
+            // 防御：同一时刻只允许一个压缩（当前只有压缩线程会调用）
+            if (compaction_active_.load())
             {
                 return true;
             }
-        }
-        else
-        {
-            if (!current_level->should_compact())
+
+            current_level = sstable_levels_[level];
+            next_level = sstable_levels_[level + 1];
+
+            if (level == 0)
+            {
+                if (current_level->sstable_count() < config_.level0_max_tables)
+                {
+                    return true;
+                }
+            }
+            else if (!current_level->should_compact())
             {
                 return true;
             }
+
+            // 简化实现：压缩整个层级。
+            // 用 snapshot_tables() 取拷贝，避免持有内部 vector 的引用被并发修改。
+            sstables_to_compact = current_level->snapshot_tables();
+            if (sstables_to_compact.empty())
+            {
+                return true;
+            }
+
+            compaction_active_.store(true);
         }
 
-        // 获取需要压缩的表
-        // 简化实现：压缩整个层级。
-        // 用 snapshot_tables() 取拷贝，避免持有内部 vector 的引用被并发修改。
-        auto sstables_to_compact = current_level->snapshot_tables();
-        if (sstables_to_compact.empty())
-        {
-            return true;
-        }
-
-        // 执行压缩
+        // ---- 第二段：锁外合并（最耗时的部分） ----
         auto compacted_tables = compact_tables(sstables_to_compact, level + 1);
 
-        // 删除旧表
-        for (const auto &sstable : sstables_to_compact)
+        // ---- 第三段：安装结果 ----
         {
-            current_level->remove_sstable(sstable);
+            std::lock_guard<std::mutex> lock(operation_mutex_);
+
+            // 合并期间层级被整体替换（例如从库装载快照）时放弃本次结果；
+            // 新建的表由 shared_ptr 析构自动删除，不会留下孤儿文件。
+            if (level + 1 >= static_cast<int>(sstable_levels_.size()) ||
+                sstable_levels_[level] != current_level ||
+                sstable_levels_[level + 1] != next_level)
+            {
+                compaction_active_.store(false);
+                std::cerr << "LSMtree::compact_level: level layout changed during compaction, discarding result"
+                          << std::endl;
+                return false;
+            }
+
+            // 先挂新表再摘旧表：中间态只会让读路径看到重复数据，不会丢数据
+            for (const auto &sstable : compacted_tables)
+            {
+                next_level->add_sstable(sstable);
+            }
+            for (const auto &sstable : sstables_to_compact)
+            {
+                current_level->remove_sstable(sstable);
+            }
+
+            compaction_active_.store(false);
         }
 
-        // 添加新表到下一层级
-        for (const auto &sstable : compacted_tables)
-        {
-            next_level->add_sstable(sstable);
-            std::cerr << "LSMtree::compact_level: Added SSTable to Level " << level + 1 << ", current count: "
-                      << next_level->sstable_count() << std::endl;
-        }
+        std::cerr << "LSMtree::compact_level: L" << level << " -> L" << level + 1
+                  << ", in=" << sstables_to_compact.size()
+                  << ", out=" << compacted_tables.size()
+                  << ", L" << level + 1 << " count=" << next_level->sstable_count() << std::endl;
 
         return true;
     }

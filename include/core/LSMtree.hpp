@@ -117,6 +117,10 @@ namespace core
 
         std::atomic<uint64_t> last_file_ts_{0}; // 已分配的最大文件时间戳
 
+        // 是否有压缩正在进行（含锁外的合并阶段）。受 operation_mutex_ 保护地置位/清零，
+        // 读取可无锁。用于对外观测，并防止同一时刻出现两个压缩。
+        std::atomic<bool> compaction_active_{false};
+
         // WAL 保留区间（pin）：pin id -> 必须保留的最小 ts
         // 必须在 wal_pin_mutex_ 下访问
         std::mutex wal_pin_mutex_;
@@ -187,7 +191,9 @@ namespace core
         // 状态
         LSMstate state() const { return state_; }
         bool is_running() const { return state_ == LSMstate::RUNNING; }
-        bool is_compacting() const { return state_ == LSMstate::COMPACTING; }
+        // 压缩是否正在进行。压缩期间 state_ 仍是 RUNNING（写路径不受影响），
+        // 所以用独立标志而不是 state_。
+        bool is_compacting() const { return compaction_active_.load(); }
 
         // 复制相关
         std::shared_ptr<WriteAheadLog> GetWAL() const { return wal_; }
