@@ -1,5 +1,9 @@
 #include "Reactors/event_loop.hpp"
 #include <iostream>
+#include <cerrno>
+#include <cstring>
+#include <chrono>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef FD_SETSIZE
@@ -77,12 +81,15 @@ namespace Reactors
 
     EventLoop::EventLoop()
         : wakeup_fd_(-1),
-          wakeup_write_fd_(-1),
           looping_(false),
           quit_(false)
     {
         epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
         wakeup_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        // epoll_wait 的事件缓冲区必须预先分配：空 vector 的 data() 是 nullptr，
+        // 会让 epoll_wait(epfd, nullptr, 0, timeout) 每次都返回 EINVAL(-1)，
+        // 事件循环空转 100% CPU 且永远收不到任何事件（连接堆在 accept 队列里）。
+        active_events_.resize(1024);
         UpdateChannel(wakeup_fd_, kReadEvent, [this](int)
                       { HandleWakeup(); });
     }
@@ -370,9 +377,16 @@ namespace Reactors
                     active_events_.resize(active_events_.size() * 2);
                 }
             }
-            else if (num_events == -1)
+            else if (num_events < 0)
             {
-                continue;
+                // 不要静默 continue：EINVAL/EBADF 会变成死循环空转，
+                // 这里至少打日志并让出 CPU，避免把问题掩盖成"客户端卡住"。
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                std::cerr << "[EventLoop] epoll_wait error: " << strerror(errno) << std::endl;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
 
             DoPendingTasks();

@@ -130,6 +130,15 @@ namespace Reactors
                     else
                     {
                         std::cerr << "[MainReactor] accept error: " << TK_ERR << std::endl;
+#ifndef _WIN32
+                        // EMFILE/ENFILE/EBADF/EINVAL 不是瞬时错误，继续 accept 只会
+                        // 在水平触发的 epoll 里原地空转，先把本轮循环让出去。
+                        if (TK_ERR == EMFILE || TK_ERR == ENFILE ||
+                            TK_ERR == EBADF || TK_ERR == EINVAL)
+                        {
+                            break;
+                        }
+#endif
                         continue;
                     }
                 }
